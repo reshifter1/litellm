@@ -131,20 +131,20 @@ A stream that already delivered a non-empty content, reasoning, or tool/function
 
 ## Per-attempt outcome integration
 
-`async_pre_call_deployment_hook` records each deployment attempt with its `deployment_id` and `order`. The callback also reads `async_log_failure_event` payloads as a best-effort source of per-attempt status, but the existing logging callbacks have known attribution issues on midstream paths. For deterministic per-attempt statuses, the core router/streaming integration should call this method after each failed deployment attempt:
+`async_pre_call_deployment_hook` records each deployment attempt with its `deployment_id` and `order`. The router/streaming core calls `async_route_attempt_failed` after each failed deployment attempt (HTTP/provider failures and streaming failures before any output is delivered) with the actual deployment id, order, status and error type:
 
 ```python
 await callback.async_route_attempt_failed(
     request_id=litellm_call_id,
     deployment_id=(deployment.get("model_info") or {}).get("id"),
-    order=(deployment.get("litellm_params") or {}).get("order"),
+    order=litellm.utils._get_deployment_order(deployment),
     status_code=provider_status_code,
-    error_type=type(exception).__name__,
+    error_type=exception_type_name,
     model_group=deployment.get("model_name"),
 )
 ```
 
-Call it for HTTP/provider failures and for streaming failures that occur before any output is delivered. Do not call it for successful attempts; success cleanup happens through `async_post_call_success_hook`, `async_log_success_event`, or the streaming iterator's normal completion. State is keyed by `litellm_call_id`, so parallel requests stay isolated, and stale states are removed after the TTL (default 1800 seconds).
+The call is made for every active callback exposing this method and is idempotent per pending attempt; it never changes the client error. `async_log_failure_event` remains a best-effort fallback that only fills an existing unfinished attempt matched by deployment id and never appends a misattributed attempt. Successful attempts are not recorded; success cleanup happens through `async_post_call_success_hook`, `async_log_success_event`, or the streaming iterator's normal completion. State is keyed by `litellm_call_id`, so parallel requests stay isolated, and stale states are removed after the TTL (default 1800 seconds).
 
 ## Client error transformation
 

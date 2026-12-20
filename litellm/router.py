@@ -1905,6 +1905,7 @@ class Router:
                     model_response=response,
                     messages=messages,
                     initial_kwargs=input_kwargs_for_streaming_fallback,
+                    deployment=deployment,
                 )
 
             return response
@@ -1916,6 +1917,11 @@ class Router:
             if deployment is not None:
                 self._set_deployment_num_retries_on_exception(e, deployment)
                 self._set_failed_deployment_id_on_exception(e, deployment)
+                self._notify_route_attempt_failed_sync(
+                    request_id=self._route_attempt_request_id(kwargs),
+                    deployment=deployment,
+                    exception=e,
+                )
             raise e
 
     def _get_silent_experiment_kwargs(self, **kwargs) -> dict:
@@ -2121,6 +2127,151 @@ class Router:
         )
 
     @staticmethod
+    def _route_attempt_request_id(*sources: Any) -> Optional[str]:
+        for source in sources:
+            if source is None:
+                continue
+            if isinstance(source, dict):
+                candidate = source.get("litellm_call_id")
+                if isinstance(candidate, str) and candidate:
+                    return candidate
+                for metadata_key in ("metadata", "litellm_metadata"):
+                    metadata = source.get(metadata_key)
+                    if isinstance(metadata, dict):
+                        candidate = metadata.get("litellm_call_id")
+                        if isinstance(candidate, str) and candidate:
+                            return candidate
+                logging_obj = source.get("litellm_logging_obj")
+            else:
+                logging_obj = getattr(source, "logging_obj", source)
+            candidate = getattr(logging_obj, "litellm_call_id", None)
+            if isinstance(candidate, str) and candidate:
+                return candidate
+        return None
+
+    @staticmethod
+    def _route_attempt_callbacks() -> List[Any]:
+        callbacks: List[Any] = []
+        seen: Set[int] = set()
+        for callback in getattr(litellm, "callbacks", None) or []:
+            if id(callback) in seen:
+                continue
+            if callable(getattr(callback, "async_route_attempt_failed", None)):
+                seen.add(id(callback))
+                callbacks.append(callback)
+        return callbacks
+
+    @staticmethod
+    def _route_attempt_outcome(exception: Exception) -> Tuple[Optional[int], str]:
+        from litellm.exceptions import MidStreamFallbackError
+
+        underlying: Exception = exception
+        if isinstance(exception, MidStreamFallbackError) and isinstance(
+            exception.original_exception, Exception
+        ):
+            underlying = exception.original_exception
+        status_code: Optional[int] = None
+        for attribute in ("status_code", "code"):
+            value = getattr(underlying, attribute, None)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int) and 100 <= value <= 599:
+                status_code = value
+                break
+            if isinstance(value, str) and value.strip().isdigit():
+                code = int(value.strip())
+                if 100 <= code <= 599:
+                    status_code = code
+                    break
+        if status_code is None:
+            response = getattr(underlying, "response", None)
+            value = getattr(response, "status_code", None)
+            if (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and 100 <= value <= 599
+            ):
+                status_code = value
+        return status_code, type(underlying).__name__
+
+    @staticmethod
+    def _route_attempt_callback_kwargs(
+        request_id: Optional[str],
+        deployment: Optional[dict],
+        exception: Exception,
+    ) -> Optional[Dict[str, Any]]:
+        if not request_id or not isinstance(deployment, dict):
+            return None
+        status_code, error_type = Router._route_attempt_outcome(exception)
+        return {
+            "request_id": request_id,
+            "deployment_id": (deployment.get("model_info") or {}).get("id"),
+            "order": litellm.utils._get_deployment_order(deployment),
+            "status_code": status_code,
+            "error_type": error_type,
+            "model_group": deployment.get("model_name"),
+        }
+
+    async def _notify_route_attempt_failed(
+        self,
+        *,
+        request_id: Optional[str],
+        deployment: Optional[dict],
+        exception: Exception,
+    ) -> None:
+        kwargs = self._route_attempt_callback_kwargs(request_id, deployment, exception)
+        if kwargs is None:
+            return
+        for callback in self._route_attempt_callbacks():
+            try:
+                await callback.async_route_attempt_failed(**kwargs)
+            except Exception as callback_error:
+                verbose_router_logger.debug(
+                    "route attempt failure callback failed: %s",
+                    type(callback_error).__name__,
+                )
+
+    def _notify_route_attempt_failed_sync(
+        self,
+        *,
+        request_id: Optional[str],
+        deployment: Optional[dict],
+        exception: Exception,
+    ) -> None:
+        kwargs = self._route_attempt_callback_kwargs(request_id, deployment, exception)
+        if kwargs is None:
+            return
+        callbacks = self._route_attempt_callbacks()
+        if not callbacks:
+            return
+        from litellm.litellm_core_utils.asyncify import run_async_function
+
+        for callback in callbacks:
+            try:
+                run_async_function(callback.async_route_attempt_failed, **kwargs)
+            except Exception as callback_error:
+                verbose_router_logger.debug(
+                    "route attempt failure callback failed: %s",
+                    type(callback_error).__name__,
+                )
+
+    def _resolve_stream_deployment(
+        self, model_response: Any, deployment: Optional[dict]
+    ) -> Optional[dict]:
+        if isinstance(deployment, dict):
+            return deployment
+        hidden_params = getattr(model_response, "_hidden_params", None)
+        if not isinstance(hidden_params, dict):
+            return None
+        model_id = hidden_params.get("model_id")
+        if model_id is None:
+            return None
+        for candidate in self.model_list:
+            if (candidate.get("model_info") or {}).get("id") == model_id:
+                return candidate
+        return None
+
+    @staticmethod
     def _combine_fallback_usage(
         fallback_item: ModelResponseStream,
         complete_response_object_usage: Optional[Usage],
@@ -2146,6 +2297,7 @@ class Router:
         model_response: CustomStreamWrapper,
         messages: List[Dict[str, str]],
         initial_kwargs: dict,
+        deployment: Optional[dict] = None,
     ) -> CustomStreamWrapper:
         """
         Helper to iterate over a streaming response.
@@ -2185,6 +2337,15 @@ class Router:
             except MidStreamFallbackError as e:
                 if self._midstream_error_has_meaningful_output(e, emitted_meaningful):
                     raise
+                await self._notify_route_attempt_failed(
+                    request_id=self._route_attempt_request_id(
+                        initial_kwargs, model_response
+                    ),
+                    deployment=self._resolve_stream_deployment(
+                        model_response, deployment
+                    ),
+                    exception=e,
+                )
                 from litellm.main import stream_chunk_builder
 
                 complete_response_object = stream_chunk_builder(
@@ -2657,6 +2818,7 @@ class Router:
         model_response: CustomStreamWrapper,
         messages: List[Dict[str, str]],
         initial_kwargs: dict,
+        deployment: Optional[dict] = None,
     ) -> CustomStreamWrapper:
         """
         Sync equivalent of _acompletion_streaming_iterator.
@@ -2700,6 +2862,15 @@ class Router:
                     e, emitted_meaningful
                 ):
                     raise
+                router_self._notify_route_attempt_failed_sync(
+                    request_id=router_self._route_attempt_request_id(
+                        initial_kwargs, model_response
+                    ),
+                    deployment=router_self._resolve_stream_deployment(
+                        model_response, deployment
+                    ),
+                    exception=e,
+                )
                 from litellm.main import stream_chunk_builder
 
                 complete_response_object = stream_chunk_builder(
@@ -2955,6 +3126,7 @@ class Router:
                     model_response=response,
                     messages=messages,
                     initial_kwargs=input_kwargs_for_streaming_fallback,
+                    deployment=deployment,
                 )
 
             return response
@@ -2970,6 +3142,11 @@ class Router:
             if deployment is not None:
                 self._set_deployment_num_retries_on_exception(e, deployment)
                 self._set_failed_deployment_id_on_exception(e, deployment)
+                await self._notify_route_attempt_failed(
+                    request_id=self._route_attempt_request_id(kwargs),
+                    deployment=deployment,
+                    exception=e,
+                )
             raise e
         except Exception as e:
             verbose_router_logger.info(
@@ -2981,6 +3158,11 @@ class Router:
             if deployment is not None:
                 self._set_deployment_num_retries_on_exception(e, deployment)
                 self._set_failed_deployment_id_on_exception(e, deployment)
+                await self._notify_route_attempt_failed(
+                    request_id=self._route_attempt_request_id(kwargs),
+                    deployment=deployment,
+                    exception=e,
+                )
             raise e
 
     def _update_kwargs_before_fallbacks(

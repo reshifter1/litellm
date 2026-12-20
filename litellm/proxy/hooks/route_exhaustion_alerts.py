@@ -355,9 +355,13 @@ class RouteExhaustionAlertCallback(CustomLogger):
         status_code: Optional[int] = None,
         error_type: Optional[str] = None,
         model_group: Optional[str] = None,
+        append_if_missing: bool = True,
+        overwrite: bool = True,
     ) -> None:
         state = self._states.get(request_id)
         if state is None:
+            if not append_if_missing:
+                return
             if not self._is_target_group(model_group):
                 return
             state = self._get_or_create_state(request_id, model_group)
@@ -372,29 +376,38 @@ class RouteExhaustionAlertCallback(CustomLogger):
         safe_status = _coerce_status_code(status_code)
         safe_error = _safe_error_type(error_type)
         target = None
+        fallback_match = None
         for attempt in reversed(state.attempts):
-            if attempt.status_code is not None or attempt.error_type is not None:
-                continue
-            if safe_deployment is not None and attempt.deployment_id == safe_deployment:
-                target = attempt
-                break
-            if (
+            matches_deployment = (
+                safe_deployment is not None
+                and attempt.deployment_id == safe_deployment
+            )
+            matches_order = (
                 safe_deployment is None
                 and order is not None
                 and attempt.order == order
                 and attempt.deployment_id is None
-            ):
+            )
+            if not matches_deployment and not matches_order:
+                continue
+            if fallback_match is None:
+                fallback_match = attempt
+            if attempt.status_code is None and attempt.error_type is None:
                 target = attempt
                 break
         if target is None:
+            target = fallback_match
+        if target is None:
+            if not append_if_missing:
+                return
             target = _AttemptRecord(
                 deployment_id=safe_deployment,
                 order=order if order is not None else len(state.attempts) + 1,
             )
             state.attempts.append(target)
-        if safe_status is not None:
+        if safe_status is not None and (overwrite or target.status_code is None):
             target.status_code = safe_status
-        if safe_error is not None:
+        if safe_error is not None and (overwrite or target.error_type is None):
             target.error_type = safe_error
         state.updated_at = self._now()
 
@@ -444,6 +457,8 @@ class RouteExhaustionAlertCallback(CustomLogger):
             status_code=error_info.get("error_code"),
             error_type=error_info.get("error_class"),
             model_group=payload.get("model_group"),
+            append_if_missing=False,
+            overwrite=False,
         )
 
     async def async_log_success_event(

@@ -11,6 +11,7 @@ COPY litellm/types/litellm_core_utils/streaming_chunk_builder_utils.py /tmp/patc
 COPY litellm/router.py /tmp/patch/router.py
 COPY litellm/litellm_core_utils/streaming_handler.py /tmp/patch/core_streaming_handler.py
 COPY litellm/exceptions.py /tmp/patch/exceptions.py
+COPY litellm/proxy/hooks/route_exhaustion_alerts.py /tmp/patch/route_exhaustion_alerts.py
 
 RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(litellm.__file__))')" && \
     cp /tmp/patch/main.py "$LITELLM_DIR/main.py" && \
@@ -19,6 +20,7 @@ RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(lite
     cp /tmp/patch/router.py "$LITELLM_DIR/router.py" && \
     cp /tmp/patch/core_streaming_handler.py "$LITELLM_DIR/litellm_core_utils/streaming_handler.py" && \
     cp /tmp/patch/exceptions.py "$LITELLM_DIR/exceptions.py" && \
+    cp /tmp/patch/route_exhaustion_alerts.py "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py" && \
     rm -rf /tmp/patch && \
     python3 -m compileall -q \
         "$LITELLM_DIR/main.py" \
@@ -26,4 +28,5 @@ RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(lite
         "$LITELLM_DIR/types/litellm_core_utils/streaming_chunk_builder_utils.py" \
         "$LITELLM_DIR/router.py" \
         "$LITELLM_DIR/litellm_core_utils/streaming_handler.py" \
-        "$LITELLM_DIR/exceptions.py"
+        "$LITELLM_DIR/exceptions.py" \
+        "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py"
