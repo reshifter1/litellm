@@ -957,6 +957,7 @@ class MidStreamFallbackError(ServiceUnavailableError):  # type: ignore
         num_retries: Optional[int] = None,
         generated_content: str = "",
         is_pre_first_chunk: bool = False,
+        has_meaningful_chunk: bool = False,
     ):
         original_status = getattr(original_exception, "status_code", None)
         self.status_code = int(original_status) if original_status is not None else 503
@@ -969,6 +970,7 @@ class MidStreamFallbackError(ServiceUnavailableError):  # type: ignore
         self.num_retries = num_retries
         self.generated_content = generated_content
         self.is_pre_first_chunk = is_pre_first_chunk
+        self.has_meaningful_chunk = has_meaningful_chunk
 
         # Create a response if one wasn't provided
         if response is None:

@@ -2094,6 +2094,33 @@ class Router:
             raise e
 
     @staticmethod
+    def _stream_chunk_has_meaningful_content(chunk: Any) -> bool:
+        if chunk is None:
+            return False
+        event_type = getattr(chunk, "type", None)
+        if isinstance(event_type, str):
+            if event_type in (
+                "response.output_text.delta",
+                "response.function_call_arguments.delta",
+                "response.reasoning_text.delta",
+                "response.reasoning_summary_text.delta",
+                "response.refusal.delta",
+            ):
+                return bool(getattr(chunk, "delta", None))
+            return False
+        return CustomStreamWrapper._chunk_has_meaningful_content(chunk)
+
+    @staticmethod
+    def _midstream_error_has_meaningful_output(
+        e: Any, emitted_meaningful: bool
+    ) -> bool:
+        return (
+            emitted_meaningful
+            or bool(getattr(e, "has_meaningful_chunk", False))
+            or bool(getattr(e, "generated_content", ""))
+        )
+
+    @staticmethod
     def _combine_fallback_usage(
         fallback_item: ModelResponseStream,
         complete_response_object_usage: Optional[Usage],
@@ -2149,10 +2176,15 @@ class Router:
 
         async def stream_with_fallbacks():
             fallback_response = None  # Track for cleanup in finally
+            emitted_meaningful = False
             try:
                 async for item in model_response:
+                    if self._stream_chunk_has_meaningful_content(item):
+                        emitted_meaningful = True
                     yield item
             except MidStreamFallbackError as e:
+                if self._midstream_error_has_meaningful_output(e, emitted_meaningful):
+                    raise
                 from litellm.main import stream_chunk_builder
 
                 complete_response_object = stream_chunk_builder(
@@ -2175,24 +2207,9 @@ class Router:
                         "content_policy_fallbacks", self.content_policy_fallbacks
                     )
                     initial_kwargs["original_function"] = self._acompletion
-                    if e.is_pre_first_chunk or not e.generated_content:
-                        # No content was generated before the error (e.g. a
-                        # rate-limit 429 on the very first chunk).  Retry with
-                        # the original messages — adding a continuation prompt
-                        # would waste tokens and confuse the model.
-                        initial_kwargs["messages"] = messages
-                    else:
-                        initial_kwargs["messages"] = messages + [
-                            {
-                                "role": "system",
-                                "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-                            },
-                            {
-                                "role": "assistant",
-                                "content": e.generated_content,
-                                "prefix": True,
-                            },
-                        ]
+                    # Fallback is only allowed before any meaningful output
+                    # reached the client, so retry with the original messages.
+                    initial_kwargs["messages"] = messages
                     self._update_kwargs_before_fallbacks(
                         model=model_group, kwargs=initial_kwargs
                     )
@@ -2544,10 +2561,15 @@ class Router:
 
         async def stream_with_fallbacks():
             fallback_response = None
+            emitted_meaningful = False
             try:
                 async for item in source_iterator:
+                    if Router._stream_chunk_has_meaningful_content(item):
+                        emitted_meaningful = True
                     yield item
             except MidStreamFallbackError as e:
+                if Router._midstream_error_has_meaningful_output(e, emitted_meaningful):
+                    raise
                 partial_usage = Router._extract_partial_responses_usage(source_iterator)
                 try:
                     model_group = cast(str, initial_kwargs.get("model"))
@@ -2568,18 +2590,8 @@ class Router:
                     initial_kwargs["original_function"] = (
                         self._ageneric_api_call_with_fallbacks_helper
                     )
-                    if e.is_pre_first_chunk or not e.generated_content:
-                        # No content generated before the error — retry with the
-                        # original input. Adding a continuation prompt would
-                        # waste tokens and confuse the model.
-                        pass
-                    else:
-                        initial_kwargs["input"] = (
-                            Router._build_responses_continuation_input(
-                                initial_kwargs.get("input"),
-                                e.generated_content,
-                            )
-                        )
+                    # Fallback is only allowed before any meaningful output
+                    # reached the client, so retry with the original input.
                     # The Responses-API path stores observability metadata
                     # under "litellm_metadata" (not the default "metadata") —
                     # see _ageneric_api_call_with_fallbacks. Mirroring that
@@ -2677,10 +2689,17 @@ class Router:
 
         def stream_with_fallbacks():
             fallback_response = None
+            emitted_meaningful = False
             try:
                 for item in model_response:
+                    if router_self._stream_chunk_has_meaningful_content(item):
+                        emitted_meaningful = True
                     yield item
             except MidStreamFallbackError as e:
+                if router_self._midstream_error_has_meaningful_output(
+                    e, emitted_meaningful
+                ):
+                    raise
                 from litellm.main import stream_chunk_builder
 
                 complete_response_object = stream_chunk_builder(
@@ -2704,20 +2723,7 @@ class Router:
                         router_self.content_policy_fallbacks,
                     )
                     initial_kwargs["original_function"] = router_self._completion
-                    if e.is_pre_first_chunk or not e.generated_content:
-                        initial_kwargs["messages"] = messages
-                    else:
-                        initial_kwargs["messages"] = messages + [
-                            {
-                                "role": "system",
-                                "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-                            },
-                            {
-                                "role": "assistant",
-                                "content": e.generated_content,
-                                "prefix": True,
-                            },
-                        ]
+                    initial_kwargs["messages"] = messages
                     router_self._update_kwargs_before_fallbacks(
                         model=model_group, kwargs=initial_kwargs
                     )

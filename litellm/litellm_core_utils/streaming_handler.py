@@ -115,6 +115,7 @@ class CustomStreamWrapper:
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
         self.sent_last_chunk = False
+        self.has_sent_meaningful_chunk = False
         self._stream_created_time: float = time.time()
 
         litellm_params: GenericLiteLLMParams = GenericLiteLLMParams(
@@ -220,6 +221,65 @@ class CustomStreamWrapper:
                 model=self.model or "",
                 llm_provider=self.custom_llm_provider or "",
             )
+
+    @staticmethod
+    def _delta_has_meaningful_content(delta: Any) -> bool:
+        if delta is None:
+            return False
+        content = getattr(delta, "content", None)
+        if isinstance(content, str):
+            if content:
+                return True
+        elif content:
+            return True
+        tool_calls = getattr(delta, "tool_calls", None)
+        if isinstance(tool_calls, (list, tuple)):
+            if len(tool_calls) > 0:
+                return True
+        elif tool_calls:
+            return True
+        if getattr(delta, "function_call", None) is not None:
+            return True
+        reasoning_content = getattr(delta, "reasoning_content", None)
+        if isinstance(reasoning_content, str) and reasoning_content:
+            return True
+        if getattr(delta, "audio", None) is not None:
+            return True
+        if getattr(delta, "images", None):
+            return True
+        return False
+
+    @classmethod
+    def _chunk_has_meaningful_content(cls, chunk: Any) -> bool:
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            return False
+        for choice in choices:
+            delta = getattr(choice, "delta", None)
+            if delta is not None and cls._delta_has_meaningful_content(delta):
+                return True
+            text = getattr(choice, "text", None)
+            if isinstance(text, str) and text:
+                return True
+        return False
+
+    def _mark_sent_meaningful_chunk(self, chunk: Any) -> None:
+        if self.has_sent_meaningful_chunk:
+            return
+        if self._chunk_has_meaningful_content(chunk):
+            self.has_sent_meaningful_chunk = True
+
+    def _raise_incomplete_stream_error(self) -> "NoReturn":
+        from litellm.exceptions import MidStreamFallbackError
+
+        raise MidStreamFallbackError(
+            message="Stream ended before a finish_reason was received",
+            model=self.model or "",
+            llm_provider=self.custom_llm_provider or "",
+            generated_content=self.response_uptil_now,
+            is_pre_first_chunk=not self.has_sent_meaningful_chunk,
+            has_meaningful_chunk=self.has_sent_meaningful_chunk,
+        )
 
     def __iter__(self) -> Iterator["ModelResponseStream"]:
         return self
@@ -1969,6 +2029,7 @@ class CustomStreamWrapper:
                         self._last_returned_hidden_params = response._hidden_params
                         # Add MCP metadata to final chunk if present
                         response = self._add_mcp_metadata_to_final_chunk(response)
+                    self._mark_sent_meaningful_chunk(response)
                     # RETURN RESULT
                     return response
 
@@ -2033,6 +2094,8 @@ class CustomStreamWrapper:
                     return response
                 raise  # Re-raise StopIteration
             else:
+                if self.received_finish_reason is None:
+                    self._raise_incomplete_stream_error()
                 self.sent_last_chunk = True
                 processed_chunk = self.finish_reason_handler()
                 if self.stream_options is None:  # add usage as hidden param
@@ -2169,6 +2232,7 @@ class CustomStreamWrapper:
                         # Add MCP metadata to final chunk if present (after hooks)
                         processed_chunk = self._add_mcp_metadata_to_final_chunk(processed_chunk)  # type: ignore[reportArgumentType]
 
+                    self._mark_sent_meaningful_chunk(processed_chunk)
                     return processed_chunk
                 raise StopAsyncIteration
             else:  # temporary patch for non-aiohttp async calls
@@ -2199,6 +2263,7 @@ class CustomStreamWrapper:
                         )
                         # RETURN RESULT
                         self.chunks.append(processed_chunk)
+                        self._mark_sent_meaningful_chunk(processed_chunk)
                         return processed_chunk
         except (StopAsyncIteration, StopIteration):
             if self.sent_last_chunk is True:
@@ -2274,6 +2339,8 @@ class CustomStreamWrapper:
 
                 raise StopAsyncIteration  # Re-raise StopIteration
             else:
+                if self.received_finish_reason is None:
+                    self._raise_incomplete_stream_error()
                 self.sent_last_chunk = True
                 processed_chunk = self.finish_reason_handler()
                 return processed_chunk
@@ -2380,7 +2447,8 @@ class CustomStreamWrapper:
             llm_provider=self.custom_llm_provider or "anthropic",
             original_exception=mapped_exception,
             generated_content=self.response_uptil_now,
-            is_pre_first_chunk=not self.sent_first_chunk,
+            is_pre_first_chunk=not self.has_sent_meaningful_chunk,
+            has_meaningful_chunk=self.has_sent_meaningful_chunk,
         )
 
     @staticmethod

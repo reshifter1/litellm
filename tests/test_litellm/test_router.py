@@ -1397,8 +1397,8 @@ async def test_acompletion_streaming_iterator():
     assert all(chunk in mock_chunks for chunk in collected_chunks)
     print("✓ Successfully streamed all chunks")
 
-    # Test 2: MidStreamFallbackError with fallback
-    print("\n=== Test 2: MidStreamFallbackError with fallback ===")
+    # Test 2: MidStreamFallbackError after content does not fall back
+    print("\n=== Test 2: MidStreamFallbackError after content ===")
 
     # Create error that should trigger after first chunk
     error = MidStreamFallbackError(
@@ -1435,19 +1435,9 @@ async def test_acompletion_streaming_iterator():
     setattr(mock_error_response, "custom_llm_provider", "openai")
     setattr(mock_error_response, "logging_obj", MagicMock())
 
-    # Mock the fallback response
-    fallback_chunks = [
-        MagicMock(choices=[MagicMock(delta=MagicMock(content=" world"))]),
-        MagicMock(choices=[MagicMock(delta=MagicMock(content="!"))]),
-    ]
-
-    mock_fallback_response = AsyncIterator(fallback_chunks)
-
-    # Mock the fallback function
     with patch.object(
         router,
         "async_function_with_fallbacks_common_utils",
-        return_value=mock_fallback_response,
     ) as mock_fallback_utils:
         collected_chunks = []
         result = await router._acompletion_streaming_iterator(
@@ -1456,33 +1446,13 @@ async def test_acompletion_streaming_iterator():
             initial_kwargs=initial_kwargs,
         )
 
-        async for chunk in result:
-            collected_chunks.append(chunk)
+        with pytest.raises(MidStreamFallbackError):
+            async for chunk in result:
+                collected_chunks.append(chunk)
 
-        # Verify fallback was called
-        assert mock_fallback_utils.called
-        call_args = mock_fallback_utils.call_args
-
-        # Check that generated content was added to messages
-        fallback_kwargs = call_args.kwargs["kwargs"]
-        modified_messages = fallback_kwargs["messages"]
-
-        # Should have original message + system message + assistant message with prefix
-        assert len(modified_messages) == 3
-        assert modified_messages[0] == {"role": "user", "content": "Hello"}
-        assert modified_messages[1]["role"] == "system"
-        assert "continuation" in modified_messages[1]["content"]
-        assert modified_messages[2]["role"] == "assistant"
-        assert modified_messages[2]["content"] == "Hello"
-        assert modified_messages[2]["prefix"] == True
-
-        # Verify fallback parameters
-        assert call_args.kwargs["disable_fallbacks"] == False
-        assert call_args.kwargs["model_group"] == "gpt-4"
-
-        # Should get original chunk + fallback chunks
-        assert len(collected_chunks) == 3  # 1 original + 2 fallback
-        print("✓ Fallback system called correctly with proper message modification")
+        assert not mock_fallback_utils.called
+        assert len(collected_chunks) == 1
+        print("✓ Fallback blocked after first content chunk")
 
     print("\n=== All tests passed! ===")
 
@@ -1796,6 +1766,187 @@ async def test_acompletion_streaming_iterator_pre_first_chunk_skips_continuation
         assert fallback_kwargs["messages"] == messages
 
 
+@pytest.mark.asyncio
+async def test_acompletion_streaming_iterator_service_chunk_allows_fallback():
+    from unittest.mock import MagicMock
+
+    from litellm.exceptions import MidStreamFallbackError
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4", "api_key": "fake-key"},
+            }
+        ],
+    )
+    messages = [{"role": "user", "content": "Hello"}]
+    initial_kwargs = {"model": "gpt-4", "stream": True}
+
+    service_chunk = MagicMock(
+        choices=[
+            MagicMock(
+                delta=MagicMock(
+                    content="",
+                    role="assistant",
+                    tool_calls=None,
+                    function_call=None,
+                    reasoning_content=None,
+                    audio=None,
+                    images=None,
+                )
+            )
+        ]
+    )
+    fallback_chunk = MagicMock(
+        choices=[
+            MagicMock(
+                delta=MagicMock(
+                    content="fallback",
+                    role=None,
+                    tool_calls=None,
+                    function_call=None,
+                    reasoning_content=None,
+                    audio=None,
+                    images=None,
+                )
+            )
+        ]
+    )
+
+    class StreamWithServiceChunk:
+        model = "gpt-4"
+        custom_llm_provider = "openai"
+        logging_obj = MagicMock()
+        chunks = []
+
+        def __init__(self):
+            self._index = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._index == 0:
+                self._index += 1
+                return service_chunk
+            if self._index == 1:
+                self._index += 1
+                raise MidStreamFallbackError(
+                    message="stream closed before content",
+                    model="gpt-4",
+                    llm_provider="openai",
+                    generated_content="",
+                    is_pre_first_chunk=True,
+                )
+            raise StopAsyncIteration
+
+    class FallbackStream:
+        def __aiter__(self):
+            return self
+
+        def __init__(self):
+            self._yielded = False
+
+        async def __anext__(self):
+            if self._yielded:
+                raise StopAsyncIteration
+            self._yielded = True
+            return fallback_chunk
+
+    with patch.object(
+        router,
+        "async_function_with_fallbacks_common_utils",
+        return_value=FallbackStream(),
+    ) as mock_fallback_utils:
+        wrapped = await router._acompletion_streaming_iterator(
+            model_response=StreamWithServiceChunk(),
+            messages=messages,
+            initial_kwargs=initial_kwargs,
+        )
+        collected = [chunk async for chunk in wrapped]
+
+    assert mock_fallback_utils.called
+    assert mock_fallback_utils.call_args.kwargs["kwargs"]["messages"] == messages
+    assert collected == [service_chunk, fallback_chunk]
+
+
+@pytest.mark.asyncio
+async def test_acompletion_streaming_iterator_tool_chunk_blocks_fallback():
+    from unittest.mock import MagicMock
+
+    from litellm.exceptions import MidStreamFallbackError
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4", "api_key": "fake-key"},
+            }
+        ],
+    )
+    messages = [{"role": "user", "content": "Call a tool"}]
+    initial_kwargs = {"model": "gpt-4", "stream": True}
+
+    tool_chunk = MagicMock(
+        choices=[
+            MagicMock(
+                delta=MagicMock(
+                    content=None,
+                    role=None,
+                    tool_calls=[MagicMock()],
+                    function_call=None,
+                    reasoning_content=None,
+                    audio=None,
+                    images=None,
+                )
+            )
+        ]
+    )
+
+    class StreamWithToolChunk:
+        model = "gpt-4"
+        custom_llm_provider = "openai"
+        logging_obj = MagicMock()
+        chunks = []
+
+        def __init__(self):
+            self._index = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._index == 0:
+                self._index += 1
+                return tool_chunk
+            raise MidStreamFallbackError(
+                message="stream closed after tool call",
+                model="gpt-4",
+                llm_provider="openai",
+                generated_content="",
+                is_pre_first_chunk=False,
+                has_meaningful_chunk=False,
+            )
+
+    with patch.object(
+        router,
+        "async_function_with_fallbacks_common_utils",
+    ) as mock_fallback_utils:
+        wrapped = await router._acompletion_streaming_iterator(
+            model_response=StreamWithToolChunk(),
+            messages=messages,
+            initial_kwargs=initial_kwargs,
+        )
+        collected = []
+        with pytest.raises(MidStreamFallbackError):
+            async for chunk in wrapped:
+                collected.append(chunk)
+
+    mock_fallback_utils.assert_not_called()
+    assert collected == [tool_chunk]
+
+
 # ---------------------------------------------------------------------------
 # Shared helpers for the _aresponses_streaming_iterator test suite.
 # ---------------------------------------------------------------------------
@@ -2035,9 +2186,8 @@ async def test_aresponses_streaming_iterator_pre_first_chunk_skips_continuation(
 
 
 @pytest.mark.asyncio
-async def test_aresponses_streaming_iterator_partial_content_injects_continuation():
-    """Mid-stream error: input is rewritten to include user prompt +
-    developer instruction + prior assistant message with partial output."""
+async def test_aresponses_streaming_iterator_partial_content_blocks_fallback():
+    """Mid-stream error after output text must not trigger continuation fallback."""
     from litellm.exceptions import MidStreamFallbackError
 
     router = _make_router_with_fallback()
@@ -2066,18 +2216,11 @@ async def test_aresponses_streaming_iterator_partial_content_injects_continuatio
                 "original_generic_function": litellm.aresponses,
             },
         )
-        async for _ in wrapped:
-            pass
+        with pytest.raises(MidStreamFallbackError):
+            async for _ in wrapped:
+                pass
 
-    new_input = mock_fallback_utils.call_args.kwargs["kwargs"]["input"]
-    assert isinstance(new_input, list)
-    assert new_input[0]["role"] == "user"
-    assert new_input[0]["content"][0]["text"] == "What's the capital of France?"
-    assert new_input[1]["role"] == "developer"
-    assert "do not repeat" in new_input[1]["content"][0]["text"].lower()
-    assert new_input[2]["role"] == "assistant"
-    assert new_input[2]["content"][0]["type"] == "output_text"
-    assert new_input[2]["content"][0]["text"] == "The capital of France is"
+    mock_fallback_utils.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2099,13 +2242,13 @@ async def test_aresponses_streaming_iterator_combines_partial_usage():
     src = _make_responses_iterator(
         bridge=True,
         chat_chunks=[MagicMock()],
-        chunks=[MagicMock(type="response.output_text.delta")],
+        chunks=[MagicMock(type="response.created")],
         error=MidStreamFallbackError(
             message="boom",
             model="gpt-4",
             llm_provider="anthropic",
-            is_pre_first_chunk=False,
-            generated_content="hello",
+            is_pre_first_chunk=True,
+            generated_content="",
         ),
     )
 

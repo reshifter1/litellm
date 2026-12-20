@@ -8,13 +8,22 @@ FROM ghcr.io/berriai/litellm:v1.88.0-rc.3
 COPY litellm/main.py /tmp/patch/main.py
 COPY litellm/litellm_core_utils/streaming_chunk_builder_utils.py /tmp/patch/core_streaming_chunk_builder_utils.py
 COPY litellm/types/litellm_core_utils/streaming_chunk_builder_utils.py /tmp/patch/types_streaming_chunk_builder_utils.py
+COPY litellm/router.py /tmp/patch/router.py
+COPY litellm/litellm_core_utils/streaming_handler.py /tmp/patch/core_streaming_handler.py
+COPY litellm/exceptions.py /tmp/patch/exceptions.py
 
 RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(litellm.__file__))')" && \
     cp /tmp/patch/main.py "$LITELLM_DIR/main.py" && \
     cp /tmp/patch/core_streaming_chunk_builder_utils.py "$LITELLM_DIR/litellm_core_utils/streaming_chunk_builder_utils.py" && \
     cp /tmp/patch/types_streaming_chunk_builder_utils.py "$LITELLM_DIR/types/litellm_core_utils/streaming_chunk_builder_utils.py" && \
+    cp /tmp/patch/router.py "$LITELLM_DIR/router.py" && \
+    cp /tmp/patch/core_streaming_handler.py "$LITELLM_DIR/litellm_core_utils/streaming_handler.py" && \
+    cp /tmp/patch/exceptions.py "$LITELLM_DIR/exceptions.py" && \
     rm -rf /tmp/patch && \
     python3 -m compileall -q \
         "$LITELLM_DIR/main.py" \
         "$LITELLM_DIR/litellm_core_utils/streaming_chunk_builder_utils.py" \
-        "$LITELLM_DIR/types/litellm_core_utils/streaming_chunk_builder_utils.py"
+        "$LITELLM_DIR/types/litellm_core_utils/streaming_chunk_builder_utils.py" \
+        "$LITELLM_DIR/router.py" \
+        "$LITELLM_DIR/litellm_core_utils/streaming_handler.py" \
+        "$LITELLM_DIR/exceptions.py"
