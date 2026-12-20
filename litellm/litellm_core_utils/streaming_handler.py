@@ -116,6 +116,7 @@ class CustomStreamWrapper:
         self.sent_first_chunk = False
         self.sent_last_chunk = False
         self.has_sent_meaningful_chunk = False
+        self.last_chunk_missing_finish_reason = False
         self._stream_created_time: float = time.time()
 
         litellm_params: GenericLiteLLMParams = GenericLiteLLMParams(
@@ -268,18 +269,6 @@ class CustomStreamWrapper:
             return
         if self._chunk_has_meaningful_content(chunk):
             self.has_sent_meaningful_chunk = True
-
-    def _raise_incomplete_stream_error(self) -> "NoReturn":
-        from litellm.exceptions import MidStreamFallbackError
-
-        raise MidStreamFallbackError(
-            message="Stream ended before a finish_reason was received",
-            model=self.model or "",
-            llm_provider=self.custom_llm_provider or "",
-            generated_content=self.response_uptil_now,
-            is_pre_first_chunk=not self.has_sent_meaningful_chunk,
-            has_meaningful_chunk=self.has_sent_meaningful_chunk,
-        )
 
     def __iter__(self) -> Iterator["ModelResponseStream"]:
         return self
@@ -1948,6 +1937,7 @@ class CustomStreamWrapper:
             and self.custom_llm_provider == "cached_response"
         ):
             cache_hit = True
+        self.last_chunk_missing_finish_reason = False
         self._check_max_streaming_duration()
         try:
             if self.completion_stream is None:
@@ -2094,8 +2084,9 @@ class CustomStreamWrapper:
                     return response
                 raise  # Re-raise StopIteration
             else:
-                if self.received_finish_reason is None:
-                    self._raise_incomplete_stream_error()
+                self.last_chunk_missing_finish_reason = (
+                    self.received_finish_reason is None
+                )
                 self.sent_last_chunk = True
                 processed_chunk = self.finish_reason_handler()
                 if self.stream_options is None:  # add usage as hidden param
@@ -2141,6 +2132,7 @@ class CustomStreamWrapper:
             and self.custom_llm_provider == "cached_response"
         ):
             cache_hit = True
+        self.last_chunk_missing_finish_reason = False
         self._check_max_streaming_duration()
         try:
             if self.completion_stream is None:
@@ -2339,8 +2331,9 @@ class CustomStreamWrapper:
 
                 raise StopAsyncIteration  # Re-raise StopIteration
             else:
-                if self.received_finish_reason is None:
-                    self._raise_incomplete_stream_error()
+                self.last_chunk_missing_finish_reason = (
+                    self.received_finish_reason is None
+                )
                 self.sent_last_chunk = True
                 processed_chunk = self.finish_reason_handler()
                 return processed_chunk
@@ -2447,7 +2440,7 @@ class CustomStreamWrapper:
             llm_provider=self.custom_llm_provider or "anthropic",
             original_exception=mapped_exception,
             generated_content=self.response_uptil_now,
-            is_pre_first_chunk=not self.has_sent_meaningful_chunk,
+            is_pre_first_chunk=not self.sent_first_chunk,
             has_meaningful_chunk=self.has_sent_meaningful_chunk,
         )
 

@@ -234,6 +234,8 @@ class RoutingArgs(enum.Enum):
 
 class Router:
     model_names: set = set()
+    _STRICT_STREAM_MODEL_GROUPS = frozenset({"base", "smart"})
+    _STRICT_STREAM_FLAG = "_litellm_strict_stream_contract"
     cache_responses: Optional[bool] = False
     default_cache_time_seconds: int = 1 * 60 * 60  # 1 hour
     tenacity = None
@@ -1809,6 +1811,9 @@ class Router:
             kwargs["model"] = model
             kwargs["messages"] = messages
             kwargs["original_function"] = self._completion
+            kwargs[self._STRICT_STREAM_FLAG] = (
+                self._should_enforce_strict_stream_contract(model)
+            )
             self._update_kwargs_before_fallbacks(model=model, kwargs=kwargs)
 
             response = self.function_with_fallbacks(**kwargs)
@@ -1822,10 +1827,19 @@ class Router:
         model_name = None
         deployment = None
         try:
+            strict_stream = (
+                bool(kwargs.get(self._STRICT_STREAM_FLAG))
+                if self._STRICT_STREAM_FLAG in kwargs
+                else self._should_enforce_strict_stream_contract(model)
+            )
             # Capture kwargs before deployment selection so the streaming
             # fallback iterator can re-dispatch with the original model group.
             input_kwargs_for_streaming_fallback = kwargs.copy()
             input_kwargs_for_streaming_fallback["model"] = model
+            input_kwargs_for_streaming_fallback[self._STRICT_STREAM_FLAG] = (
+                strict_stream
+            )
+            kwargs.pop(self._STRICT_STREAM_FLAG, None)
 
             # pick the one that is available (lowest TPM/RPM)
             deployment = self.get_available_deployment(
@@ -2058,6 +2072,9 @@ class Router:
             kwargs["messages"] = messages
             kwargs["stream"] = stream
             kwargs["original_function"] = self._acompletion
+            kwargs[self._STRICT_STREAM_FLAG] = (
+                self._should_enforce_strict_stream_contract(model)
+            )
 
             self._update_kwargs_before_fallbacks(model=model, kwargs=kwargs)
             request_priority = kwargs.get("priority") or self.default_priority
@@ -2271,6 +2288,48 @@ class Router:
                 return candidate
         return None
 
+    def _should_enforce_strict_stream_contract(self, model: Any) -> bool:
+        if not isinstance(model, str):
+            return False
+        current = model.strip()
+        if current in self._STRICT_STREAM_MODEL_GROUPS:
+            return True
+        seen: Set[str] = {current}
+        while current:
+            alias_target = self._get_model_from_alias(current)
+            if not isinstance(alias_target, str) or alias_target in seen:
+                return False
+            current = alias_target.strip()
+            if current in self._STRICT_STREAM_MODEL_GROUPS:
+                return True
+            seen.add(current)
+        return False
+
+    def _is_strict_stream_enabled(self, kwargs: Optional[dict]) -> bool:
+        if not isinstance(kwargs, dict):
+            return False
+        if self._STRICT_STREAM_FLAG in kwargs:
+            return bool(kwargs.get(self._STRICT_STREAM_FLAG))
+        return self._should_enforce_strict_stream_contract(kwargs.get("model"))
+
+    @staticmethod
+    def _build_strict_incomplete_stream_error(
+        model_response: Any, emitted_meaningful: bool
+    ) -> Exception:
+        from litellm.exceptions import MidStreamFallbackError
+
+        return MidStreamFallbackError(
+            message="Stream ended before a finish_reason was received",
+            model=getattr(model_response, "model", "") or "",
+            llm_provider=getattr(model_response, "custom_llm_provider", "") or "",
+            generated_content=getattr(model_response, "response_uptil_now", "") or "",
+            is_pre_first_chunk=not emitted_meaningful,
+            has_meaningful_chunk=bool(
+                emitted_meaningful
+                or getattr(model_response, "has_sent_meaningful_chunk", False)
+            ),
+        )
+
     @staticmethod
     def _combine_fallback_usage(
         fallback_item: ModelResponseStream,
@@ -2329,23 +2388,34 @@ class Router:
         async def stream_with_fallbacks():
             fallback_response = None  # Track for cleanup in finally
             emitted_meaningful = False
+            strict_stream = self._is_strict_stream_enabled(initial_kwargs)
             try:
                 async for item in model_response:
+                    if strict_stream and getattr(
+                        model_response, "last_chunk_missing_finish_reason", False
+                    ):
+                        raise self._build_strict_incomplete_stream_error(
+                            model_response, emitted_meaningful
+                        )
                     if self._stream_chunk_has_meaningful_content(item):
                         emitted_meaningful = True
                     yield item
             except MidStreamFallbackError as e:
-                if self._midstream_error_has_meaningful_output(e, emitted_meaningful):
-                    raise
-                await self._notify_route_attempt_failed(
-                    request_id=self._route_attempt_request_id(
-                        initial_kwargs, model_response
-                    ),
-                    deployment=self._resolve_stream_deployment(
-                        model_response, deployment
-                    ),
-                    exception=e,
+                has_meaningful_output = self._midstream_error_has_meaningful_output(
+                    e, emitted_meaningful
                 )
+                if strict_stream and has_meaningful_output:
+                    raise
+                if not has_meaningful_output:
+                    await self._notify_route_attempt_failed(
+                        request_id=self._route_attempt_request_id(
+                            initial_kwargs, model_response
+                        ),
+                        deployment=self._resolve_stream_deployment(
+                            model_response, deployment
+                        ),
+                        exception=e,
+                    )
                 from litellm.main import stream_chunk_builder
 
                 complete_response_object = stream_chunk_builder(
@@ -2368,9 +2438,20 @@ class Router:
                         "content_policy_fallbacks", self.content_policy_fallbacks
                     )
                     initial_kwargs["original_function"] = self._acompletion
-                    # Fallback is only allowed before any meaningful output
-                    # reached the client, so retry with the original messages.
-                    initial_kwargs["messages"] = messages
+                    if strict_stream or e.is_pre_first_chunk or not e.generated_content:
+                        initial_kwargs["messages"] = messages
+                    else:
+                        initial_kwargs["messages"] = messages + [
+                            {
+                                "role": "system",
+                                "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
+                            },
+                            {
+                                "role": "assistant",
+                                "content": e.generated_content,
+                                "prefix": True,
+                            },
+                        ]
                     self._update_kwargs_before_fallbacks(
                         model=model_group, kwargs=initial_kwargs
                     )
@@ -2723,14 +2804,34 @@ class Router:
         async def stream_with_fallbacks():
             fallback_response = None
             emitted_meaningful = False
+            strict_stream = self._is_strict_stream_enabled(initial_kwargs)
             try:
                 async for item in source_iterator:
+                    if strict_stream and getattr(
+                        source_iterator, "last_chunk_missing_finish_reason", False
+                    ):
+                        raise Router._build_strict_incomplete_stream_error(
+                            source_iterator, emitted_meaningful
+                        )
                     if Router._stream_chunk_has_meaningful_content(item):
                         emitted_meaningful = True
                     yield item
             except MidStreamFallbackError as e:
-                if Router._midstream_error_has_meaningful_output(e, emitted_meaningful):
+                has_meaningful_output = Router._midstream_error_has_meaningful_output(
+                    e, emitted_meaningful
+                )
+                if strict_stream and has_meaningful_output:
                     raise
+                if not has_meaningful_output:
+                    await self._notify_route_attempt_failed(
+                        request_id=self._route_attempt_request_id(
+                            initial_kwargs, source_iterator
+                        ),
+                        deployment=self._resolve_stream_deployment(
+                            source_iterator, None
+                        ),
+                        exception=e,
+                    )
                 partial_usage = Router._extract_partial_responses_usage(source_iterator)
                 try:
                     model_group = cast(str, initial_kwargs.get("model"))
@@ -2751,8 +2852,18 @@ class Router:
                     initial_kwargs["original_function"] = (
                         self._ageneric_api_call_with_fallbacks_helper
                     )
-                    # Fallback is only allowed before any meaningful output
-                    # reached the client, so retry with the original input.
+                    if strict_stream or e.is_pre_first_chunk or not e.generated_content:
+                        # No content generated before the error — retry with the
+                        # original input. Adding a continuation prompt would
+                        # waste tokens and confuse the model.
+                        pass
+                    else:
+                        initial_kwargs["input"] = (
+                            Router._build_responses_continuation_input(
+                                initial_kwargs.get("input"),
+                                e.generated_content,
+                            )
+                        )
                     # The Responses-API path stores observability metadata
                     # under "litellm_metadata" (not the default "metadata") —
                     # see _ageneric_api_call_with_fallbacks. Mirroring that
@@ -2852,25 +2963,36 @@ class Router:
         def stream_with_fallbacks():
             fallback_response = None
             emitted_meaningful = False
+            strict_stream = router_self._is_strict_stream_enabled(initial_kwargs)
             try:
                 for item in model_response:
+                    if strict_stream and getattr(
+                        model_response, "last_chunk_missing_finish_reason", False
+                    ):
+                        raise router_self._build_strict_incomplete_stream_error(
+                            model_response, emitted_meaningful
+                        )
                     if router_self._stream_chunk_has_meaningful_content(item):
                         emitted_meaningful = True
                     yield item
             except MidStreamFallbackError as e:
-                if router_self._midstream_error_has_meaningful_output(
-                    e, emitted_meaningful
-                ):
-                    raise
-                router_self._notify_route_attempt_failed_sync(
-                    request_id=router_self._route_attempt_request_id(
-                        initial_kwargs, model_response
-                    ),
-                    deployment=router_self._resolve_stream_deployment(
-                        model_response, deployment
-                    ),
-                    exception=e,
+                has_meaningful_output = (
+                    router_self._midstream_error_has_meaningful_output(
+                        e, emitted_meaningful
+                    )
                 )
+                if strict_stream and has_meaningful_output:
+                    raise
+                if not has_meaningful_output:
+                    router_self._notify_route_attempt_failed_sync(
+                        request_id=router_self._route_attempt_request_id(
+                            initial_kwargs, model_response
+                        ),
+                        deployment=router_self._resolve_stream_deployment(
+                            model_response, deployment
+                        ),
+                        exception=e,
+                    )
                 from litellm.main import stream_chunk_builder
 
                 complete_response_object = stream_chunk_builder(
@@ -2894,7 +3016,20 @@ class Router:
                         router_self.content_policy_fallbacks,
                     )
                     initial_kwargs["original_function"] = router_self._completion
-                    initial_kwargs["messages"] = messages
+                    if strict_stream or e.is_pre_first_chunk or not e.generated_content:
+                        initial_kwargs["messages"] = messages
+                    else:
+                        initial_kwargs["messages"] = messages + [
+                            {
+                                "role": "system",
+                                "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
+                            },
+                            {
+                                "role": "assistant",
+                                "content": e.generated_content,
+                                "prefix": True,
+                            },
+                        ]
                     router_self._update_kwargs_before_fallbacks(
                         model=model_group, kwargs=initial_kwargs
                     )
@@ -2996,8 +3131,17 @@ class Router:
             {}
         )  # this is a temporary dict to debug timeout issues
         try:
+            strict_stream = (
+                bool(kwargs.get(self._STRICT_STREAM_FLAG))
+                if self._STRICT_STREAM_FLAG in kwargs
+                else self._should_enforce_strict_stream_contract(model)
+            )
             input_kwargs_for_streaming_fallback = kwargs.copy()
             input_kwargs_for_streaming_fallback["model"] = model
+            input_kwargs_for_streaming_fallback[self._STRICT_STREAM_FLAG] = (
+                strict_stream
+            )
+            kwargs.pop(self._STRICT_STREAM_FLAG, None)
 
             parent_otel_span = _get_parent_otel_span_from_kwargs(kwargs)
             start_time = time.time()
@@ -4722,6 +4866,7 @@ class Router:
         """
         try:
             kwargs["model"] = model
+            kwargs.pop(self._STRICT_STREAM_FLAG, None)
             kwargs["original_generic_function"] = original_function
             kwargs["original_function"] = self._ageneric_api_call_with_fallbacks_helper
             self._update_kwargs_before_fallbacks(
@@ -4830,6 +4975,7 @@ class Router:
                 **kwargs,
                 "model": model_name,
             }
+            response_kwargs.pop(self._STRICT_STREAM_FLAG, None)
             # Only set custom_llm_provider if it's not None
             if custom_llm_provider is not None:
                 response_kwargs["custom_llm_provider"] = custom_llm_provider
@@ -4907,7 +5053,10 @@ class Router:
         # fallback to the original reference for any non-picklable value.
         # The original_generic_function is preserved so the per-attempt
         # helper knows which underlying API to call on fallback.
+        strict_stream = self._should_enforce_strict_stream_contract(kwargs.get("model"))
+        kwargs.pop(self._STRICT_STREAM_FLAG, None)
         fallback_kwargs: Dict[str, Any] = kwargs.copy()
+        fallback_kwargs[self._STRICT_STREAM_FLAG] = strict_stream
         if isinstance(fallback_kwargs.get("litellm_metadata"), dict):
             fallback_kwargs["litellm_metadata"] = safe_deep_copy(
                 fallback_kwargs["litellm_metadata"]

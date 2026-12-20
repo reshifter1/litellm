@@ -2401,11 +2401,9 @@ async def test_streaming_tool_call_completion_marks_meaningful_chunk(
 
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 @pytest.mark.asyncio
-async def test_streaming_abrupt_end_after_content_raises_error(
+async def test_streaming_abrupt_end_after_content_synthesises_finish_reason(
     logging_obj: Logging, sync_mode: bool
 ):
-    from litellm.exceptions import MidStreamFallbackError
-
     chunks = [
         _make_stream_chunk(content="", role="assistant"),
         _make_stream_chunk(content="partial answer"),
@@ -2413,30 +2411,31 @@ async def test_streaming_abrupt_end_after_content_raises_error(
     wrapper = _build_stream_wrapper(chunks, logging_obj)
     collected = []
 
-    with pytest.raises(MidStreamFallbackError) as excinfo:
-        if sync_mode:
-            for chunk in wrapper:
-                collected.append(chunk)
-        else:
-            async for chunk in wrapper:
-                collected.append(chunk)
+    if sync_mode:
+        for chunk in wrapper:
+            collected.append(chunk)
+    else:
+        async for chunk in wrapper:
+            collected.append(chunk)
 
-    assert excinfo.value.is_pre_first_chunk is False
-    assert excinfo.value.has_meaningful_chunk is True
-    assert excinfo.value.generated_content == "partial answer"
-    assert collected[-1].choices[0].delta.content == "partial answer"
-    assert not any(
-        choice.finish_reason for chunk in collected for choice in chunk.choices
+    assert wrapper.has_sent_meaningful_chunk is True
+    assert wrapper.received_finish_reason is None
+    assert collected[-1].choices[0].finish_reason == "stop"
+    assert (
+        "".join(
+            choice.delta.content or ""
+            for chunk in collected
+            for choice in chunk.choices
+        )
+        == "partial answer"
     )
 
 
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 @pytest.mark.asyncio
-async def test_streaming_abrupt_end_after_tool_call_raises_error(
+async def test_streaming_abrupt_end_after_tool_call_synthesises_finish_reason(
     logging_obj: Logging, sync_mode: bool
 ):
-    from litellm.exceptions import MidStreamFallbackError
-
     chunks = [
         _make_stream_chunk(content="", role="assistant"),
         _make_tool_call_chunk(),
@@ -2444,44 +2443,42 @@ async def test_streaming_abrupt_end_after_tool_call_raises_error(
     wrapper = _build_stream_wrapper(chunks, logging_obj)
     collected = []
 
-    with pytest.raises(MidStreamFallbackError) as excinfo:
-        if sync_mode:
-            for chunk in wrapper:
-                collected.append(chunk)
-        else:
-            async for chunk in wrapper:
-                collected.append(chunk)
+    if sync_mode:
+        for chunk in wrapper:
+            collected.append(chunk)
+    else:
+        async for chunk in wrapper:
+            collected.append(chunk)
 
-    assert excinfo.value.is_pre_first_chunk is False
-    assert excinfo.value.has_meaningful_chunk is True
-    assert excinfo.value.generated_content == ""
-    assert collected[-1].choices[0].delta.tool_calls is not None
-    assert not any(
-        choice.finish_reason for chunk in collected for choice in chunk.choices
+    assert wrapper.has_sent_meaningful_chunk is True
+    assert wrapper.received_finish_reason is None
+    assert collected[-1].choices[0].finish_reason in ("stop", "tool_calls")
+    assert any(
+        choice.delta.tool_calls
+        for chunk in collected
+        for choice in chunk.choices
+        if getattr(choice.delta, "tool_calls", None)
     )
 
 
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 @pytest.mark.asyncio
-async def test_streaming_abrupt_end_after_service_chunk_is_pre_first_chunk(
+async def test_streaming_abrupt_end_after_service_chunk_synthesises_finish_reason(
     logging_obj: Logging, sync_mode: bool
 ):
-    from litellm.exceptions import MidStreamFallbackError
-
     chunks = [
         _make_stream_chunk(content="", role="assistant"),
         _make_stream_chunk(content=""),
     ]
     wrapper = _build_stream_wrapper(chunks, logging_obj)
+    collected = []
 
-    with pytest.raises(MidStreamFallbackError) as excinfo:
-        if sync_mode:
-            for _ in wrapper:
-                pass
-        else:
-            async for _ in wrapper:
-                pass
+    if sync_mode:
+        for chunk in wrapper:
+            collected.append(chunk)
+    else:
+        async for chunk in wrapper:
+            collected.append(chunk)
 
-    assert excinfo.value.is_pre_first_chunk is True
-    assert excinfo.value.has_meaningful_chunk is False
-    assert excinfo.value.generated_content == ""
+    assert wrapper.received_finish_reason is None
+    assert collected[-1].choices[0].finish_reason == "stop"
