@@ -1,5 +1,6 @@
 import re
 import time
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -83,45 +84,6 @@ def _extract_metadata(kwargs: Mapping[str, object]) -> Mapping[str, object]:
         if metadata is not None:
             return metadata
     return {}
-
-
-def _extract_request_id(data: object) -> str | None:
-    source = _as_mapping(data)
-    if source is None:
-        logging_obj = getattr(data, "logging_obj", data)
-        candidate = getattr(logging_obj, "litellm_call_id", None)
-        if isinstance(candidate, str) and 0 < len(candidate) <= 256:
-            return candidate
-        return None
-    candidate = source.get("litellm_call_id")
-    if isinstance(candidate, str) and 0 < len(candidate) <= 256:
-        return candidate
-    for key in ("metadata", "litellm_metadata"):
-        metadata = _as_mapping(source.get(key))
-        if metadata is not None:
-            candidate = metadata.get("litellm_call_id")
-            if isinstance(candidate, str) and 0 < len(candidate) <= 256:
-                return candidate
-    logging_obj = source.get("litellm_logging_obj")
-    candidate = getattr(logging_obj, "litellm_call_id", None)
-    if isinstance(candidate, str) and 0 < len(candidate) <= 256:
-        return candidate
-    return None
-
-
-def _extract_order(*sources: object) -> int | None:
-    for source in sources:
-        mapping = _as_mapping(source)
-        if mapping is None:
-            continue
-        order = mapping.get("order")
-        if isinstance(order, bool):
-            continue
-        if isinstance(order, int) and order >= 0:
-            return order
-        if isinstance(order, str) and order.strip().isdigit():
-            return int(order.strip())
-    return None
 
 
 def _is_chat_call_type(call_type: object) -> bool:
@@ -300,7 +262,7 @@ class _AttemptRecord:
 
 @dataclass
 class _RequestState:
-    request_id: str
+    request_token: str
     requested_model: str | None = None
     model_group: str | None = None
     attempts: list[_AttemptRecord] = field(default_factory=list)
@@ -308,7 +270,16 @@ class _RequestState:
     updated_at: float = 0.0
 
 
+@dataclass
+class _RequestBinding:
+    data: object
+    token: str
+    updated_at: float
+
+
 class RouteExhaustionAlertCallback(CustomLogger):
+    _TOKEN_ATTRIBUTE = "_route_exhaustion_request_token"
+
     def __init__(
         self,
         *,
@@ -323,38 +294,92 @@ class RouteExhaustionAlertCallback(CustomLogger):
         self._state_ttl_seconds = state_ttl_seconds
         self._clock = clock
         self._states: dict[str, _RequestState] = {}
+        self._bindings: dict[int, _RequestBinding] = {}
+        self._binding_ids_by_token: dict[str, int] = {}
 
     def _now(self) -> float:
         return float(self._clock())
 
+    def _token_from_logging_obj(self, logging_obj: object) -> str | None:
+        token = getattr(logging_obj, self._TOKEN_ATTRIBUTE, None)
+        if isinstance(token, str) and 0 < len(token) <= 64:
+            return token
+        return None
+
+    def _bind_logging_obj(self, logging_obj: object, token: str) -> bool:
+        try:
+            setattr(logging_obj, self._TOKEN_ATTRIBUTE, token)
+            return True
+        except Exception:
+            return False
+
+    def _binding_token_for_data(self, data: object) -> str | None:
+        mapping = _as_mapping(data)
+        if mapping is not None:
+            token = self._token_from_logging_obj(mapping.get("litellm_logging_obj"))
+            if token is not None:
+                return token
+        binding = self._bindings.get(id(data))
+        if binding is not None and binding.data is data:
+            return binding.token
+        return None
+
+    def _touch_binding(self, token: str, now: float) -> None:
+        data_id = self._binding_ids_by_token.get(token)
+        if data_id is not None:
+            binding = self._bindings.get(data_id)
+            if binding is not None and binding.token == token:
+                binding.updated_at = now
+
+    def _drop_binding(self, token: str) -> None:
+        data_id = self._binding_ids_by_token.pop(token, None)
+        if data_id is None:
+            return
+        binding = self._bindings.get(data_id)
+        if binding is not None and binding.token == token:
+            self._bindings.pop(data_id, None)
+
+    def _drop_request(self, token: str) -> None:
+        self._states.pop(token, None)
+        self._drop_binding(token)
+
     def _prune(self, now: float, keep: str | None = None) -> None:
-        expired = [
-            request_id
-            for request_id, state in self._states.items()
-            if request_id != keep and now - state.updated_at > self._state_ttl_seconds
+        expired_states = [
+            token
+            for token, state in tuple(self._states.items())
+            if token != keep and now - state.updated_at > self._state_ttl_seconds
         ]
-        for request_id in expired:
-            self._states.pop(request_id, None)
+        for token in expired_states:
+            self._drop_request(token)
+        expired_bindings = [
+            data_id
+            for data_id, binding in tuple(self._bindings.items())
+            if binding.token != keep and now - binding.updated_at > self._state_ttl_seconds
+        ]
+        for data_id in expired_bindings:
+            binding = self._bindings.pop(data_id, None)
+            if binding is not None and self._binding_ids_by_token.get(binding.token) == data_id:
+                self._binding_ids_by_token.pop(binding.token, None)
 
     def _is_target_group(self, value: object) -> bool:
         return isinstance(value, str) and value.strip() in self._target_groups
 
     def _get_or_create_state(
         self,
-        request_id: str,
+        request_token: str,
         *,
         model_group: str | None = None,
         requested_model: str | None = None,
     ) -> _RequestState:
-        state = self._states.get(request_id)
+        state = self._states.get(request_token)
         if state is None:
             state = _RequestState(
-                request_id=request_id,
+                request_token=request_token,
                 requested_model=_safe_label(requested_model),
                 model_group=_safe_label(model_group),
                 updated_at=self._now(),
             )
-            self._states[request_id] = state
+            self._states[request_token] = state
             return state
         if state.model_group is None and self._is_target_group(model_group):
             state.model_group = _safe_label(model_group)
@@ -364,109 +389,136 @@ class RouteExhaustionAlertCallback(CustomLogger):
         return state
 
     @staticmethod
-    def _deployment_info(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[str | None, object]:
+    def _deployment_id(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> str | None:
         model_info = _as_mapping(kwargs.get("model_info"))
         if model_info is None:
             model_info = _as_mapping(metadata.get("model_info"))
         if model_info is None:
-            return None, {}
-        return _safe_label(model_info.get("id")), model_info
+            return None
+        return _safe_label(model_info.get("id"))
+
+    @staticmethod
+    def _apply_previous_models(state: _RequestState, metadata: Mapping[str, object]) -> None:
+        previous = metadata.get("previous_models")
+        if not isinstance(previous, (list, tuple)):
+            return
+        for item in previous:
+            mapping = _as_mapping(item)
+            if mapping is None:
+                continue
+            deployment_id = _safe_label(mapping.get("deployment_id"))
+            error_type = _safe_error_type(mapping.get("exception_type"))
+            if deployment_id is None:
+                continue
+            for attempt in reversed(state.attempts):
+                if attempt.deployment_id != deployment_id:
+                    continue
+                if attempt.error_type is None and error_type is not None:
+                    attempt.error_type = error_type
+                break
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: object,
+        cache: object,
+        data: dict[str, object],
+        call_type: object,
+    ) -> object | None:
+        if not _is_chat_call_type(call_type):
+            return None
+        data_mapping = _as_mapping(data)
+        if data_mapping is None:
+            return None
+        logging_obj = data_mapping.get("litellm_logging_obj")
+        if logging_obj is None:
+            return None
+        token = self._token_from_logging_obj(logging_obj)
+        if token is None:
+            token = uuid.uuid4().hex
+            if not self._bind_logging_obj(logging_obj, token):
+                return None
+        now = self._now()
+        self._prune(now, keep=token)
+        self._bindings[id(data)] = _RequestBinding(data=data, token=token, updated_at=now)
+        self._binding_ids_by_token[token] = id(data)
+        return None
 
     async def async_pre_call_deployment_hook(
         self, kwargs: dict[str, object], call_type: CallTypes | None
     ) -> dict[str, object] | None:
         if not _is_chat_call_type(call_type):
             return None
-        request_id = _extract_request_id(kwargs)
-        if request_id is None:
-            return None
         metadata = _extract_metadata(kwargs)
         resolved_group = _safe_label(metadata.get("deployment_model_name"))
         if resolved_group is None or not self._is_target_group(resolved_group):
             return None
-        existing = self._states.get(request_id)
-        if existing is not None and existing.model_group is not None and existing.model_group != resolved_group:
+        token = self._token_from_logging_obj(kwargs.get("litellm_logging_obj"))
+        if token is None:
             return None
         now = self._now()
-        self._prune(now, keep=request_id)
+        self._prune(now, keep=token)
+        existing = self._states.get(token)
+        if existing is not None and existing.model_group is not None and existing.model_group != resolved_group:
+            return None
         public_group = _safe_label(metadata.get("model_group")) or _safe_label(metadata.get("original_model_group"))
-        requested_model = (
-            public_group
-            if public_group is not None and public_group != resolved_group
-            else existing.requested_model
-            if existing is not None
-            else None
-        )
+        if existing is not None and existing.requested_model is not None:
+            requested_model = existing.requested_model
+        elif public_group is not None and public_group != resolved_group:
+            requested_model = public_group
+        else:
+            requested_model = None
         state = self._get_or_create_state(
-            request_id,
+            token,
             model_group=resolved_group,
             requested_model=requested_model,
         )
-        deployment_id, model_info = self._deployment_info(kwargs, metadata)
-        order = _extract_order(kwargs, metadata, model_info, {"order": len(state.attempts) + 1})
-        state.attempts.append(_AttemptRecord(deployment_id=deployment_id, order=order))
+        self._apply_previous_models(state, metadata)
+        deployment_id = self._deployment_id(kwargs, metadata)
+        state.attempts.append(_AttemptRecord(deployment_id=deployment_id, order=len(state.attempts) + 1))
+        state.updated_at = now
+        self._touch_binding(token, now)
         return None
 
     def _record_attempt_outcome(
         self,
-        request_id: str,
+        request_token: str,
         *,
         deployment_id: object,
-        order: int | None = None,
         status_code: object,
         error_type: object,
-        model_group: object = None,
-        append_if_missing: bool = True,
-        overwrite: bool = True,
     ) -> None:
-        state = self._states.get(request_id)
+        state = self._states.get(request_token)
         if state is None:
-            safe_group = _safe_label(model_group)
-            if not append_if_missing or safe_group is None or not self._is_target_group(safe_group):
-                return
-            state = self._get_or_create_state(request_id, model_group=safe_group)
-        if state.model_group is None:
-            safe_group = _safe_label(model_group)
-            if safe_group is None or not self._is_target_group(safe_group):
-                return
-            state.model_group = safe_group
-        elif not self._is_target_group(state.model_group):
             return
         safe_deployment = _safe_label(deployment_id)
         safe_status = _coerce_status_code(status_code)
         safe_error = _safe_error_type(error_type)
         target: _AttemptRecord | None = None
-        fallback_match: _AttemptRecord | None = None
-        for attempt in reversed(state.attempts):
-            matches_deployment = safe_deployment is not None and attempt.deployment_id == safe_deployment
-            matches_order = (
-                safe_deployment is None
-                and order is not None
-                and attempt.order == order
-                and attempt.deployment_id is None
-            )
-            if not matches_deployment and not matches_order:
-                continue
-            if fallback_match is None:
-                fallback_match = attempt
-            if attempt.status_code is None and attempt.error_type is None:
-                target = attempt
-                break
+        fallback: _AttemptRecord | None = None
+        if safe_deployment is not None:
+            for attempt in reversed(state.attempts):
+                if attempt.deployment_id != safe_deployment:
+                    continue
+                if fallback is None:
+                    fallback = attempt
+                if attempt.status_code is None and attempt.error_type is None:
+                    target = attempt
+                    break
+            if target is None:
+                target = fallback
+        else:
+            for attempt in reversed(state.attempts):
+                if attempt.status_code is None or attempt.error_type is None:
+                    target = attempt
+                    break
         if target is None:
-            target = fallback_match
-        if target is None:
-            if not append_if_missing:
-                return
-            target = _AttemptRecord(
-                deployment_id=safe_deployment,
-                order=order if order is not None else len(state.attempts) + 1,
-            )
-            state.attempts.append(target)
-        if safe_status is not None and (overwrite or target.status_code is None):
+            return
+        if safe_status is not None:
             target.status_code = safe_status
-        if safe_error is not None and (overwrite or target.error_type is None):
+        if safe_error is not None:
             target.error_type = safe_error
         state.updated_at = self._now()
+        self._touch_binding(request_token, state.updated_at)
 
     async def async_post_call_failure_deployment_hook(
         self,
@@ -477,64 +529,27 @@ class RouteExhaustionAlertCallback(CustomLogger):
     ) -> None:
         if not _is_chat_call_type(call_type):
             return
-        request_id = _extract_request_id(request_data)
-        if request_id is None or request_id not in self._states:
+        token = self._token_from_logging_obj(request_data.get("litellm_logging_obj"))
+        if token is None:
+            token = self._binding_token_for_data(request_data)
+        if token is None or token not in self._states:
             return
         metadata = _extract_metadata(request_data)
         resolved_group = _safe_label(metadata.get("deployment_model_name"))
-        state = self._states.get(request_id)
+        state = self._states.get(token)
         if state is None:
             return
         if resolved_group is not None and state.model_group is not None and state.model_group != resolved_group:
             return
-        deployment_id, model_info = self._deployment_info(request_data, metadata)
-        order = _extract_order(request_data, metadata, model_info)
+        self._apply_previous_models(state, metadata)
+        deployment_id = self._deployment_id(request_data, metadata)
         status_code, error_type = _exception_outcome(exception)
         self._record_attempt_outcome(
-            request_id,
+            token,
             deployment_id=deployment_id,
-            order=order,
             status_code=status_code,
             error_type=error_type,
-            model_group=resolved_group or state.model_group,
         )
-
-    async def async_log_failure_event(
-        self,
-        kwargs: dict[str, object],
-        response_obj: object,
-        start_time: object,
-        end_time: object,
-    ) -> None:
-        payload = _as_mapping(kwargs.get("standard_logging_object"))
-        if payload is None:
-            return
-        request_id = payload.get("litellm_call_id") or _extract_request_id(kwargs)
-        if not isinstance(request_id, str) or request_id not in self._states:
-            return
-        error_info = _as_mapping(payload.get("error_information"))
-        if error_info is None:
-            error_info = {}
-        self._record_attempt_outcome(
-            request_id,
-            deployment_id=payload.get("model_id"),
-            status_code=error_info.get("error_code"),
-            error_type=error_info.get("error_class"),
-            model_group=payload.get("model_group"),
-            append_if_missing=False,
-            overwrite=False,
-        )
-
-    async def async_log_success_event(
-        self,
-        kwargs: dict[str, object],
-        response_obj: object,
-        start_time: object,
-        end_time: object,
-    ) -> None:
-        request_id = _extract_request_id(kwargs)
-        if request_id is not None:
-            self._states.pop(request_id, None)
 
     async def async_post_call_success_hook(
         self,
@@ -542,9 +557,9 @@ class RouteExhaustionAlertCallback(CustomLogger):
         user_api_key_dict: object,
         response: object,
     ) -> object | None:
-        request_id = _extract_request_id(data)
-        if request_id is not None:
-            self._states.pop(request_id, None)
+        token = self._binding_token_for_data(data)
+        if token is not None:
+            self._drop_request(token)
         return None
 
     def _build_event(
@@ -587,22 +602,24 @@ class RouteExhaustionAlertCallback(CustomLogger):
         user_api_key_dict: object,
         traceback_str: str | None = None,
     ) -> object | None:
-        request_id = _extract_request_id(request_data)
-        if request_id is None:
+        token = self._binding_token_for_data(request_data)
+        if token is None:
             return None
-        state = self._states.pop(request_id, None)
-        self._prune(self._now(), keep=request_id)
+        state = self._states.get(token)
+        self._drop_request(token)
+        self._prune(self._now(), keep=token)
         if state is None or not state.attempts:
             return None
         if state.model_group is None or not self._is_target_group(state.model_group):
             return None
+        metadata = _extract_metadata(request_data)
+        self._apply_previous_models(state, metadata)
         final_status, final_error_type = _exception_outcome(original_exception)
-        if state.attempts:
-            last_attempt = state.attempts[-1]
-            if last_attempt.status_code is None and final_status is not None:
-                last_attempt.status_code = final_status
-            if last_attempt.error_type is None and final_error_type is not None:
-                last_attempt.error_type = final_error_type
+        last_attempt = state.attempts[-1]
+        if last_attempt.status_code is None and final_status is not None:
+            last_attempt.status_code = final_status
+        if last_attempt.error_type is None and final_error_type is not None:
+            last_attempt.error_type = final_error_type
         event = self._build_event(state, final_status, final_error_type)
         if event is None:
             return None
@@ -614,8 +631,7 @@ class RouteExhaustionAlertCallback(CustomLogger):
                     "route exhaustion alert transport failed: %s",
                     type(exc).__name__,
                 )
-        if final_status is None:
-            return None
+        response_status = final_status if final_status is not None else 500
         from fastapi import HTTPException
 
         attempts = event.get("attempts")
@@ -629,7 +645,7 @@ class RouteExhaustionAlertCallback(CustomLogger):
         if final_error_type is not None:
             detail["error_type"] = final_error_type
         return HTTPException(
-            status_code=final_status,
+            status_code=response_status,
             detail=detail,
         )
 
@@ -639,9 +655,9 @@ class RouteExhaustionAlertCallback(CustomLogger):
         response: AsyncIterable[object],
         request_data: Mapping[str, object],
     ) -> AsyncGenerator[object, None]:
-        request_id = _extract_request_id(request_data)
-        state = self._states.get(request_id) if request_id is not None else None
-        if request_id is None or state is None:
+        token = self._binding_token_for_data(request_data)
+        state = self._states.get(token) if token is not None else None
+        if token is None or state is None:
             async for chunk in response:
                 yield chunk
             return
@@ -656,14 +672,14 @@ class RouteExhaustionAlertCallback(CustomLogger):
                 yield chunk
             completed = True
         except Exception:
-            if saw_output:
+            if saw_output and self._states.get(token) is state:
                 state.partial_output = True
                 state.updated_at = self._now()
             raise
         finally:
-            if completed and self._states.get(request_id) is state:
-                self._states.pop(request_id, None)
-            elif saw_output and self._states.get(request_id) is state:
+            if completed and self._states.get(token) is state:
+                self._drop_request(token)
+            elif saw_output and self._states.get(token) is state:
                 state.partial_output = True
 
 

@@ -1,6 +1,7 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -52,8 +53,71 @@ class ProviderError(Exception):
         self.status_code = status_code
 
 
-class MessageResponseError(ProviderError):
-    pass
+class ProxyRequest:
+    def __init__(self, client_call_id: str, model: str):
+        self.client_call_id = client_call_id
+        self.logging_obj = SimpleNamespace(litellm_call_id=client_call_id)
+        self.data: dict[str, object] = {
+            "litellm_call_id": client_call_id,
+            "model": model,
+            "metadata": {"litellm_call_id": client_call_id, "order": 99},
+            "litellm_logging_obj": self.logging_obj,
+        }
+
+    async def bind(self, callback: RouteExhaustionAlertCallback) -> "ProxyRequest":
+        await callback.async_pre_call_hook(None, None, self.data, "acompletion")
+        return self
+
+    def deployment_kwargs(
+        self,
+        *,
+        deployment_group: str,
+        deployment_id: str,
+        order: int,
+        public_group: str | None = None,
+        call_stream: bool = False,
+        previous_models: list[object] | None = None,
+        metadata_order: int | None = None,
+    ) -> dict[str, object]:
+        public = public_group if public_group is not None else deployment_group
+        metadata: dict[str, object] = {
+            "deployment_model_name": deployment_group,
+            "model_group": public,
+            "original_model_group": public,
+            "deployment": "openai/mock-shared",
+            "api_base": URL_SENTINEL,
+            "model_info": {"id": deployment_id},
+        }
+        if previous_models is not None:
+            metadata["previous_models"] = previous_models
+        if metadata_order is not None:
+            metadata["order"] = metadata_order
+        return {
+            "litellm_call_id": self.client_call_id,
+            "litellm_logging_obj": self.logging_obj,
+            "model": "openai/mock-shared",
+            "order": order,
+            "api_key": API_KEY_SENTINEL,
+            "api_base": URL_SENTINEL,
+            "stream": call_stream,
+            "messages": [{"role": "user", "content": f"{PROMPT_SENTINEL} {SECRET_SENTINEL}"}],
+            "model_info": {"id": deployment_id},
+            "metadata": metadata,
+        }
+
+    def failure_deployment_data(self, kwargs: dict[str, object]) -> Mapping[str, object]:
+        return MappingProxyType(kwargs)
+
+    def failure_data(self) -> dict[str, object]:
+        self.data.pop("litellm_logging_obj", None)
+        return self.data
+
+    async def fail(
+        self,
+        callback: RouteExhaustionAlertCallback,
+        exception: Exception,
+    ) -> object | None:
+        return await callback.async_post_call_failure_hook(self.failure_data(), exception, None)
 
 
 def _assert_safe(value: object) -> None:
@@ -67,6 +131,7 @@ def _assert_safe(value: object) -> None:
         URL_SENTINEL,
         "messages:",
         "prompt_echo=",
+        "exception_string",
     ):
         assert token.lower() not in lowered, f"leaked {token}"
     assert "://" not in dumped
@@ -85,101 +150,54 @@ def _assert_safe(value: object) -> None:
     walk(value)
 
 
-def _deployment_kwargs(
-    request_id: str,
+async def _prepare_request(
+    callback: RouteExhaustionAlertCallback,
+    client_call_id: str,
+    model: str,
     *,
     deployment_group: str,
     deployment_id: str,
-    order: int,
+    order: int = 1,
     public_group: str | None = None,
     call_stream: bool = False,
-) -> dict[str, object]:
-    public = public_group if public_group is not None else deployment_group
-    return {
-        "litellm_call_id": request_id,
-        "model": "openai/mock-shared",
-        "order": order,
-        "api_key": API_KEY_SENTINEL,
-        "api_base": URL_SENTINEL,
-        "stream": call_stream,
-        "messages": [{"role": "user", "content": f"{PROMPT_SENTINEL} {SECRET_SENTINEL}"}],
-        "model_info": {"id": deployment_id},
-        "metadata": {
-            "deployment_model_name": deployment_group,
-            "model_group": public,
-            "original_model_group": public,
-            "deployment": "openai/mock-shared",
-            "api_base": URL_SENTINEL,
-            "model_info": {"id": deployment_id},
-        },
-    }
-
-
-def _failure_request_data(
-    request_id: str,
-    *,
-    deployment_group: str,
-    deployment_id: str,
-    order: int,
-    public_group: str | None = None,
-) -> Mapping[str, object]:
-    data = _deployment_kwargs(
-        request_id,
+    previous_models: list[object] | None = None,
+    metadata_order: int | None = None,
+    deployment_order: int | None = None,
+) -> tuple[ProxyRequest, dict[str, object]]:
+    request = await ProxyRequest(client_call_id, model).bind(callback)
+    kwargs = request.deployment_kwargs(
         deployment_group=deployment_group,
         deployment_id=deployment_id,
-        order=order,
+        order=order if deployment_order is None else deployment_order,
         public_group=public_group,
+        call_stream=call_stream,
+        previous_models=previous_models,
+        metadata_order=metadata_order,
     )
-    return MappingProxyType(data)
-
-
-def _failure_logging_kwargs(
-    request_id: str,
-    *,
-    deployment_id: str,
-    group: str,
-    status_code: object,
-    error_class: object,
-) -> dict[str, object]:
-    return {
-        "litellm_call_id": request_id,
-        "messages": [{"role": "user", "content": PROMPT_SENTINEL}],
-        "api_key": API_KEY_SENTINEL,
-        "standard_logging_object": {
-            "litellm_call_id": request_id,
-            "model_id": deployment_id,
-            "model_group": group,
-            "messages": [{"role": "user", "content": PROMPT_SENTINEL}],
-            "error_information": {
-                "error_code": status_code,
-                "error_class": error_class,
-                "error_message": f"raw {UPSTREAM_ECHO} {PROMPT_SENTINEL} {URL_SENTINEL}",
-                "traceback": "Traceback with secret",
-            },
-        },
-    }
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    return request, kwargs
 
 
 @pytest.mark.asyncio
 async def test_total_failure_sends_single_safe_event_and_preserves_status() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-total", deployment_group="base", deployment_id="dep-base-order1", order=1),
-        None,
+    request = await ProxyRequest("req-total", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(
+        deployment_group="base", deployment_id="dep-base-order1", order=1, call_stream=True
     )
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
     await callback.async_post_call_failure_deployment_hook(
-        _failure_request_data("req-total", deployment_group="base", deployment_id="dep-base-order1", order=1),
+        request.failure_deployment_data(first_kwargs),
         ProviderError("ORDER1_FAILED", status_code=503),
         None,
     )
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-total", deployment_group="base", deployment_id="dep-base-order2", order=2),
-        None,
+    second_kwargs = request.deployment_kwargs(
+        deployment_group="base", deployment_id="dep-base-order2", order=2, call_stream=True
     )
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
     await callback.async_post_call_failure_deployment_hook(
-        _failure_request_data("req-total", deployment_group="base", deployment_id="dep-base-order2", order=2),
+        request.failure_deployment_data(second_kwargs),
         ProviderError("ORDER2_FAILED", status_code=502),
         None,
     )
@@ -188,12 +206,7 @@ async def test_total_failure_sends_single_safe_event_and_preserves_status() -> N
         f"ORDER2_FAILED prompt_echo={PROMPT_SENTINEL} {SECRET_SENTINEL} {UPSTREAM_ECHO} {URL_SENTINEL}",
         status_code=502,
     )
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-total", "model": "base", "stream": True, "messages": []},
-        original,
-        None,
-        traceback_str="raw traceback",
-    )
+    response = await request.fail(callback, original)
 
     assert len(transport.events) == 1
     event = transport.events[0]
@@ -236,49 +249,41 @@ async def test_total_failure_sends_single_safe_event_and_preserves_status() -> N
     assert duplicate is None
     assert len(transport.events) == 1
     assert callback._states == {}
+    assert callback._bindings == {}
 
 
 @pytest.mark.asyncio
-async def test_pre_output_stream_failure_uses_logged_attempt_outcomes() -> None:
+async def test_pre_output_sse_attempt_outcome_comes_from_server_breadcrumb() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    for order, deployment_id in ((1, "dep-base-order1"), (2, "dep-base-order2")):
-        await callback.async_pre_call_deployment_hook(
-            _deployment_kwargs(
-                "req-stream", deployment_group="base", deployment_id=deployment_id, order=order, call_stream=True
-            ),
-            None,
-        )
-    await callback.async_log_failure_event(
-        _failure_logging_kwargs(
-            "req-stream",
-            deployment_id="dep-base-order1",
-            group="base",
-            status_code="mock_mid",
-            error_class="APIError",
-        ),
-        None,
-        None,
-        None,
+    request = await ProxyRequest("req-stream", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(
+        deployment_group="base", deployment_id="dep-base-order1", order=1, call_stream=True
     )
-    await callback.async_log_failure_event(
-        _failure_logging_kwargs(
-            "req-stream",
-            deployment_id="dep-base-order2",
-            group="base",
-            status_code=502,
-            error_class="BadGatewayError",
-        ),
-        None,
-        None,
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    breadcrumb = [
+        {
+            "deployment_id": "dep-base-order1",
+            "exception_type": "APIConnectionError",
+            "exception_string": f"raw {UPSTREAM_ECHO} {PROMPT_SENTINEL} {URL_SENTINEL}",
+            "attempted_retries": 0,
+        }
+    ]
+    second_kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order2",
+        order=2,
+        call_stream=True,
+        previous_models=breadcrumb,
+    )
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(second_kwargs),
+        ProviderError("ORDER2_FAILED", status_code=502),
         None,
     )
 
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-stream", "model": "base", "stream": True},
-        MessageResponseError(f"raw {UPSTREAM_ECHO}", status_code=502),
-        None,
-    )
+    response = await request.fail(callback, ProviderError(f"raw {UPSTREAM_ECHO}", status_code=502))
 
     assert isinstance(response, HTTPException)
     assert response.status_code == 502
@@ -290,52 +295,333 @@ async def test_pre_output_stream_failure_uses_logged_attempt_outcomes() -> None:
             "deployment_id": "dep-base-order1",
             "order": 1,
             "status_code": None,
-            "error_type": "APIError",
+            "error_type": "APIConnectionError",
         },
         {
             "attempt": 2,
             "deployment_id": "dep-base-order2",
             "order": 2,
             "status_code": 502,
-            "error_type": "BadGatewayError",
+            "error_type": "ProviderError",
         },
     ]
-    assert event["error_type"] == "MessageResponseError"
     _assert_safe(event)
     _assert_safe(response.detail)
 
 
 @pytest.mark.asyncio
-async def test_metadata_spoof_and_foreign_group_do_not_alert() -> None:
+async def test_delayed_logging_callback_is_not_awaited_or_used_for_outcomes() -> None:
+    class DelayedLoggingCallback(RouteExhaustionAlertCallback):
+        def __init__(self, transport: AlertTransport):
+            super().__init__(transport=transport)
+            self.log_started = asyncio.Event()
+            self.log_release = asyncio.Event()
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            self.log_started.set()
+            await self.log_release.wait()
+
+    transport = RecordingTransport()
+    callback = DelayedLoggingCallback(transport)
+    request = await ProxyRequest("req-delayed", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(
+        deployment_group="base", deployment_id="dep-base-order1", order=1, call_stream=True
+    )
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    second_kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order2",
+        order=2,
+        call_stream=True,
+        previous_models=[
+            {
+                "deployment_id": "dep-base-order1",
+                "exception_type": "InternalServerError",
+                "exception_string": f"raw {UPSTREAM_ECHO}",
+            }
+        ],
+    )
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(second_kwargs),
+        ProviderError("second failed", status_code=502),
+        None,
+    )
+    worker = asyncio.create_task(callback.async_log_failure_event({}, None, None, None))
+    await asyncio.wait_for(callback.log_started.wait(), timeout=1)
+    assert not worker.done()
+
+    response = await asyncio.wait_for(
+        request.fail(callback, ProviderError("second failed", status_code=502)),
+        timeout=1,
+    )
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 502
+    assert len(transport.events) == 1
+    assert transport.events[0]["attempts"] == [
+        {
+            "attempt": 1,
+            "deployment_id": "dep-base-order1",
+            "order": 1,
+            "status_code": None,
+            "error_type": "InternalServerError",
+        },
+        {
+            "attempt": 2,
+            "deployment_id": "dep-base-order2",
+            "order": 2,
+            "status_code": 502,
+            "error_type": "ProviderError",
+        },
+    ]
+    callback.log_release.set()
+    await worker
+    assert len(transport.events) == 1
+    assert callback._states == {}
+
+
+@pytest.mark.asyncio
+async def test_states_use_server_binding_and_isolate_same_external_id() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
+    shared_id = "same-external-call-id"
+    base_a = await ProxyRequest(shared_id, "base").bind(callback)
+    base_b = await ProxyRequest(shared_id, "base").bind(callback)
+    smart_c = await ProxyRequest(shared_id, "smart").bind(callback)
 
-    foreign = _deployment_kwargs(
-        "req-foreign", deployment_group="legacy-old", deployment_id="dep-legacy_order1", order=1
+    async def add_attempt(
+        request: ProxyRequest,
+        *,
+        group: str,
+        deployment_id: str,
+        order: int,
+        failure_status: int,
+    ) -> None:
+        kwargs = request.deployment_kwargs(
+            deployment_group=group,
+            deployment_id=deployment_id,
+            order=order,
+            metadata_order=99,
+        )
+        await callback.async_pre_call_deployment_hook(kwargs, None)
+        await callback.async_post_call_failure_deployment_hook(
+            request.failure_deployment_data(kwargs),
+            ProviderError("attempt failed", status_code=failure_status),
+            None,
+        )
+
+    await add_attempt(base_a, group="base", deployment_id="dep-base-a1", order=1, failure_status=503)
+    await add_attempt(base_b, group="base", deployment_id="dep-base-b1", order=1, failure_status=429)
+    await add_attempt(smart_c, group="smart", deployment_id="dep-smart-c1", order=1, failure_status=503)
+    await add_attempt(base_a, group="base", deployment_id="dep-base-a2", order=2, failure_status=502)
+    await add_attempt(base_b, group="base", deployment_id="dep-base-b2", order=2, failure_status=503)
+
+    assert len(callback._states) == 3
+    assert shared_id not in callback._states
+    assert all(len(token) == 32 and token != shared_id for token in callback._states)
+
+    response_a = await base_a.fail(callback, ProviderError("a final", status_code=502))
+    response_b = await base_b.fail(callback, ProviderError("b final", status_code=503))
+    response_c = await smart_c.fail(callback, ProviderError("c final", status_code=503))
+    duplicate_a = await callback.async_post_call_failure_hook(
+        base_a.data, ProviderError("a final", status_code=502), None
     )
-    await callback.async_pre_call_deployment_hook(foreign, None)
-    await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-foreign", "model": "base"},
-        ProviderError("foreign failure", status_code=502),
+
+    assert isinstance(response_a, HTTPException)
+    assert isinstance(response_b, HTTPException)
+    assert isinstance(response_c, HTTPException)
+    assert duplicate_a is None
+    assert len(transport.events) == 3
+    by_group_and_attempts = {
+        (
+            event["model_group"],
+            tuple(attempt["deployment_id"] for attempt in event["attempts"]),
+        ): event
+        for event in transport.events
+    }
+    event_a = by_group_and_attempts[("base", ("dep-base-a1", "dep-base-a2"))]
+    event_b = by_group_and_attempts[("base", ("dep-base-b1", "dep-base-b2"))]
+    event_c = by_group_and_attempts[("smart", ("dep-smart-c1",))]
+    assert [attempt["status_code"] for attempt in event_a["attempts"]] == [503, 502]
+    assert [attempt["status_code"] for attempt in event_b["attempts"]] == [429, 503]
+    assert event_c["status_code"] == 503
+    assert response_a.detail["attempts"] == event_a["attempts"]
+    assert response_b.detail["attempts"] == event_b["attempts"]
+    assert response_c.detail["attempts"] == event_c["attempts"]
+    assert callback._states == {}
+    assert callback._bindings == {}
+
+
+@pytest.mark.asyncio
+async def test_order_comes_from_attempt_ordinal_not_client_fields() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-order", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=77,
+        metadata_order=77,
+    )
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    fail_first = dict(first_kwargs)
+    fail_first["order"] = 88
+    await callback.async_post_call_failure_deployment_hook(
+        MappingProxyType(fail_first),
+        ProviderError("first failed", status_code=503),
         None,
     )
-
-    spoofed = _deployment_kwargs("req-spoof", deployment_group="smart", deployment_id="dep-smart-order1", order=1)
-    metadata = spoofed["metadata"]
-    assert isinstance(metadata, dict)
-    metadata["model_group"] = "base"
-    metadata["requested_model"] = "base"
-    await callback.async_pre_call_deployment_hook(spoofed, None)
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-spoof", "model": "base"},
-        ProviderError("smart failure", status_code=502),
+    second_kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order2",
+        order=55,
+        metadata_order=55,
+    )
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    fail_second = dict(second_kwargs)
+    fail_second["order"] = 66
+    await callback.async_post_call_failure_deployment_hook(
+        MappingProxyType(fail_second),
+        ProviderError("second failed", status_code=502),
         None,
     )
+    response = await request.fail(callback, ProviderError("final failed", status_code=502))
+    assert isinstance(response, HTTPException)
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert [attempt["order"] for attempt in event["attempts"]] == [1, 2]
+    assert [attempt["order"] for attempt in response.detail["attempts"]] == [1, 2]
+    assert request.data["metadata"]["order"] == 99
+
+
+@pytest.mark.asyncio
+async def test_missing_numeric_status_returns_neutral_safe_http_response_without_history_status() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request, _ = await _prepare_request(
+        callback,
+        "req-no-status",
+        "base",
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+    )
+    response = await request.fail(callback, ProviderError(f"unknown {UPSTREAM_ECHO}"))
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 500
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert "status_code" not in event
+    assert event["attempts"] == [
+        {
+            "attempt": 1,
+            "deployment_id": "dep-base-order1",
+            "order": 1,
+            "status_code": None,
+            "error_type": "ProviderError",
+        }
+    ]
+    assert response.detail == {
+        "error": "All configured routes failed",
+        "model_group": "base",
+        "attempts": event["attempts"],
+        "error_type": "ProviderError",
+    }
+    _assert_safe(event)
+    _assert_safe(response.detail)
+
+
+@pytest.mark.asyncio
+async def test_missing_numeric_status_partial_stream_returns_neutral_safe_response_without_alert() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request, _ = await _prepare_request(
+        callback,
+        "req-no-status-partial",
+        "base",
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+        call_stream=True,
+    )
+
+    async def upstream() -> AsyncIterator[object]:
+        yield {"choices": [{"delta": {"content": "PARTIAL_CONTENT"}}]}
+        raise ProviderError(f"stream broke {UPSTREAM_ECHO}")
+
+    collected: list[object] = []
+    with pytest.raises(ProviderError):
+        async for chunk in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data):
+            collected.append(chunk)
+    assert collected == [{"choices": [{"delta": {"content": "PARTIAL_CONTENT"}}]}]
+
+    response = await request.fail(callback, ProviderError(f"stream broke {UPSTREAM_ECHO}"))
+
+    assert transport.events == []
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 500
+    assert response.detail == {
+        "error": "All configured routes failed",
+        "model_group": "base",
+        "attempts": [
+            {
+                "attempt": 1,
+                "deployment_id": "dep-base-order1",
+                "order": 1,
+                "status_code": None,
+                "error_type": "ProviderError",
+            }
+        ],
+        "error_type": "ProviderError",
+    }
+    _assert_safe(response.detail)
+    assert callback._states == {}
+
+
+@pytest.mark.asyncio
+async def test_metadata_spoof_does_not_change_policy_group() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-spoof", "base").bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group="smart",
+        deployment_id="dep-smart-order1",
+        order=1,
+        public_group="base",
+        metadata_order=1,
+    )
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    response = await request.fail(callback, ProviderError("smart failure", status_code=502))
 
     assert isinstance(response, HTTPException)
     assert len(transport.events) == 1
     assert transport.events[0]["model_group"] == "smart"
     assert [attempt["deployment_id"] for attempt in transport.events[0]["attempts"]] == ["dep-smart-order1"]
+    assert response.detail["model_group"] == "smart"
+
+
+@pytest.mark.asyncio
+async def test_foreign_group_and_unknown_request_do_not_alert() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+
+    foreign_request = await ProxyRequest("req-foreign", "legacy").bind(callback)
+    foreign_kwargs = foreign_request.deployment_kwargs(
+        deployment_group="legacy-old", deployment_id="dep-legacy_order1", order=1
+    )
+    await callback.async_pre_call_deployment_hook(foreign_kwargs, None)
+    foreign_response = await foreign_request.fail(callback, ProviderError("foreign failure", status_code=502))
+    unknown_response = await callback.async_post_call_failure_hook(
+        {"litellm_call_id": "unknown-request", "model": "base"},
+        ProviderError("unknown failure", status_code=502),
+        None,
+    )
+
+    assert foreign_response is None
+    assert unknown_response is None
+    assert transport.events == []
     assert callback._states == {}
 
 
@@ -343,21 +629,16 @@ async def test_metadata_spoof_and_foreign_group_do_not_alert() -> None:
 async def test_alias_resolves_to_target_group_and_keeps_public_name() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs(
-            "req-alias",
-            deployment_group="base",
-            deployment_id="dep-base-order1",
-            order=1,
-            public_group="base-alias",
-        ),
-        None,
+    request, _ = await _prepare_request(
+        callback,
+        "req-alias",
+        "base-alias",
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+        public_group="base-alias",
     )
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-alias", "model": "base-alias", "stream": True},
-        ProviderError("ORDER1_FAILED", status_code=503),
-        None,
-    )
+    response = await request.fail(callback, ProviderError("ORDER1_FAILED", status_code=503))
 
     assert isinstance(response, HTTPException)
     assert response.status_code == 503
@@ -380,108 +661,37 @@ async def test_alias_resolves_to_target_group_and_keeps_public_name() -> None:
 async def test_fallback_success_and_request_success_cleanup_without_alert() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-fallback", deployment_group="base", deployment_id="dep-base-order1", order=1),
-        None,
-    )
+    request = await ProxyRequest("req-fallback", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
     await callback.async_post_call_failure_deployment_hook(
-        _failure_request_data("req-fallback", deployment_group="base", deployment_id="dep-base-order1", order=1),
+        request.failure_deployment_data(first_kwargs),
         ProviderError("ORDER1_FAILED", status_code=503),
         None,
     )
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-fallback", deployment_group="base", deployment_id="dep-base-order2", order=2),
-        None,
-    )
-    await callback.async_post_call_success_hook({"litellm_call_id": "req-fallback", "model": "base"}, None, object())
-    stale = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-fallback", "model": "base"},
-        ProviderError("should not alert", status_code=502),
-        None,
-    )
+    second_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order2", order=2)
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_success_hook(request.data, None, object())
+    stale = await request.fail(callback, ProviderError("should not alert", status_code=502))
 
     assert stale is None
     assert transport.events == []
     assert callback._states == {}
-
-
-@pytest.mark.asyncio
-async def test_parallel_requests_are_isolated_and_duplicate_failure_sends_once() -> None:
-    transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-base", deployment_group="base", deployment_id="dep-base-order1", order=1),
-        None,
-    )
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-smart", deployment_group="smart", deployment_id="dep-smart-order1", order=1),
-        None,
-    )
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-base", deployment_group="base", deployment_id="dep-base-order2", order=2),
-        None,
-    )
-    await callback.async_post_call_failure_deployment_hook(
-        _failure_request_data("req-base", deployment_group="base", deployment_id="dep-base-order1", order=1),
-        ProviderError("base one", status_code=503),
-        None,
-    )
-    await callback.async_post_call_failure_deployment_hook(
-        _failure_request_data("req-smart", deployment_group="smart", deployment_id="dep-smart-order1", order=1),
-        ProviderError("smart one", status_code=429),
-        None,
-    )
-    await callback.async_post_call_failure_deployment_hook(
-        _failure_request_data("req-base", deployment_group="base", deployment_id="dep-base-order2", order=2),
-        ProviderError("base two", status_code=502),
-        None,
-    )
-
-    base_response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-base", "model": "base"},
-        ProviderError("base final", status_code=502),
-        None,
-    )
-    smart_response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-smart", "model": "smart"},
-        ProviderError("smart final", status_code=429),
-        None,
-    )
-    duplicate = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-smart", "model": "smart"},
-        ProviderError("smart final", status_code=429),
-        None,
-    )
-
-    assert isinstance(base_response, HTTPException)
-    assert isinstance(smart_response, HTTPException)
-    assert duplicate is None
-    assert len(transport.events) == 2
-    by_group = {str(event["model_group"]): event for event in transport.events}
-    assert set(by_group) == {"base", "smart"}
-    assert [attempt["deployment_id"] for attempt in by_group["base"]["attempts"]] == [
-        "dep-base-order1",
-        "dep-base-order2",
-    ]
-    assert [attempt["status_code"] for attempt in by_group["base"]["attempts"]] == [503, 502]
-    assert [attempt["deployment_id"] for attempt in by_group["smart"]["attempts"]] == ["dep-smart-order1"]
-    assert by_group["smart"]["attempts"][0]["status_code"] == 429
-    assert callback._states == {}
+    assert callback._bindings == {}
 
 
 @pytest.mark.asyncio
 async def test_partial_stream_output_suppresses_alert_but_sanitizes_client_error() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs(
-            "req-partial",
-            deployment_group="base",
-            deployment_id="dep-base-order1",
-            order=1,
-            call_stream=True,
-        ),
-        None,
+    request, _ = await _prepare_request(
+        callback,
+        "req-partial",
+        "base",
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+        call_stream=True,
     )
 
     async def upstream() -> AsyncIterator[object]:
@@ -491,18 +701,15 @@ async def test_partial_stream_output_suppresses_alert_but_sanitizes_client_error
 
     collected: list[object] = []
     with pytest.raises(ProviderError):
-        async for chunk in callback.async_post_call_streaming_iterator_hook(
-            None, upstream(), {"litellm_call_id": "req-partial", "stream": True}
-        ):
+        async for chunk in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data):
             collected.append(chunk)
     assert collected == [
         {"choices": [{"delta": {"role": "assistant"}}]},
         {"choices": [{"delta": {"content": "PARTIAL_CONTENT"}}]},
     ]
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-partial", "model": "base", "stream": True},
+    response = await request.fail(
+        callback,
         ProviderError(f"stream broke prompt_echo={PROMPT_SENTINEL} {UPSTREAM_ECHO}", status_code=500),
-        None,
     )
 
     assert transport.events == []
@@ -530,15 +737,14 @@ async def test_partial_stream_output_suppresses_alert_but_sanitizes_client_error
 async def test_partial_tool_call_suppresses_alert() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs(
-            "req-tool",
-            deployment_group="smart",
-            deployment_id="dep-smart-order1",
-            order=1,
-            call_stream=True,
-        ),
-        None,
+    request, _ = await _prepare_request(
+        callback,
+        "req-tool",
+        "smart",
+        deployment_group="smart",
+        deployment_id="dep-smart-order1",
+        order=1,
+        call_stream=True,
     )
 
     async def upstream() -> AsyncIterator[object]:
@@ -546,15 +752,9 @@ async def test_partial_tool_call_suppresses_alert() -> None:
         raise ProviderError("tool stream broke", status_code=500)
 
     with pytest.raises(ProviderError):
-        async for _ in callback.async_post_call_streaming_iterator_hook(
-            None, upstream(), {"litellm_call_id": "req-tool", "stream": True}
-        ):
+        async for _ in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data):
             pass
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-tool", "model": "smart", "stream": True},
-        ProviderError("tool stream broke", status_code=500),
-        None,
-    )
+    response = await request.fail(callback, ProviderError("tool stream broke", status_code=500))
 
     assert isinstance(response, HTTPException)
     assert transport.events == []
@@ -565,15 +765,14 @@ async def test_partial_tool_call_suppresses_alert() -> None:
 async def test_role_only_chunk_before_failure_is_not_partial_and_alerts() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs(
-            "req-role",
-            deployment_group="base",
-            deployment_id="dep-base-order1",
-            order=1,
-            call_stream=True,
-        ),
-        None,
+    request, _ = await _prepare_request(
+        callback,
+        "req-role",
+        "base",
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+        call_stream=True,
     )
 
     async def upstream() -> AsyncIterator[object]:
@@ -581,15 +780,9 @@ async def test_role_only_chunk_before_failure_is_not_partial_and_alerts() -> Non
         raise ProviderError("stream broke before content", status_code=503)
 
     with pytest.raises(ProviderError):
-        async for _ in callback.async_post_call_streaming_iterator_hook(
-            None, upstream(), {"litellm_call_id": "req-role", "stream": True}
-        ):
+        async for _ in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data):
             pass
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-role", "model": "base", "stream": True},
-        ProviderError("stream broke before content", status_code=503),
-        None,
-    )
+    response = await request.fail(callback, ProviderError("stream broke before content", status_code=503))
 
     assert isinstance(response, HTTPException)
     assert len(transport.events) == 1
@@ -608,30 +801,25 @@ async def test_role_only_chunk_before_failure_is_not_partial_and_alerts() -> Non
 async def test_streaming_success_cleans_up_state_without_alert() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs(
-            "req-stream-ok",
-            deployment_group="base",
-            deployment_id="dep-base-order1",
-            order=1,
-            call_stream=True,
-        ),
-        None,
+    request, _ = await _prepare_request(
+        callback,
+        "req-stream-ok",
+        "base",
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+        call_stream=True,
     )
 
     async def upstream() -> AsyncIterator[object]:
         yield {"choices": [{"delta": {"content": "OK"}}]}
         yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
 
-    chunks = [
-        chunk
-        async for chunk in callback.async_post_call_streaming_iterator_hook(
-            None, upstream(), {"litellm_call_id": "req-stream-ok", "stream": True}
-        )
-    ]
+    chunks = [chunk async for chunk in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data)]
 
     assert len(chunks) == 2
     assert callback._states == {}
+    assert callback._bindings == {}
     assert transport.events == []
 
 
@@ -639,16 +827,14 @@ async def test_streaming_success_cleans_up_state_without_alert() -> None:
 async def test_preexisting_client_error_without_attempts_does_not_alert() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-no-attempts", "base").bind(callback)
 
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-no-attempts", "model": "base"},
-        ProviderError("bad request", status_code=400),
-        None,
-    )
+    response = await request.fail(callback, ProviderError("bad request", status_code=400))
 
     assert response is None
     assert transport.events == []
     assert callback._states == {}
+    assert callback._bindings == {}
 
 
 @pytest.mark.asyncio
@@ -660,58 +846,34 @@ async def test_ttl_cleanup_discards_stale_state_and_no_alert_after_expiry() -> N
 
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport, state_ttl_seconds=10.0, clock=clock)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-stale", deployment_group="base", deployment_id="dep-base-order1", order=1),
-        None,
-    )
+    stale_request = await ProxyRequest("req-stale", "base").bind(callback)
+    stale_kwargs = stale_request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
+    await callback.async_pre_call_deployment_hook(stale_kwargs, None)
     now = 111.0
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-fresh", deployment_group="smart", deployment_id="dep-smart-order1", order=1),
-        None,
-    )
-    assert "req-stale" not in callback._states
+    fresh_request = await ProxyRequest("req-fresh", "smart").bind(callback)
+    fresh_kwargs = fresh_request.deployment_kwargs(deployment_group="smart", deployment_id="dep-smart-order1", order=1)
+    await callback.async_pre_call_deployment_hook(fresh_kwargs, None)
+    assert len(callback._states) == 1
+    assert stale_request.data not in [binding.data for binding in callback._bindings.values()]
 
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-stale", "model": "base"},
-        ProviderError("stale failure", status_code=502),
-        None,
-    )
+    response = await stale_request.fail(callback, ProviderError("stale failure", status_code=502))
     assert response is None
     assert transport.events == []
-
-
-@pytest.mark.asyncio
-async def test_missing_status_code_does_not_invent_500_for_client_error() -> None:
-    transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-no-status", deployment_group="base", deployment_id="dep-base-order1", order=1),
-        None,
-    )
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-no-status", "model": "base"},
-        ProviderError("unknown status"),
-        None,
-    )
-    assert response is None
-    assert len(transport.events) == 1
-    assert "status_code" not in transport.events[0]
-    assert transport.events[0]["attempts"][0]["status_code"] is None
 
 
 @pytest.mark.asyncio
 async def test_transport_failure_does_not_break_client_error_and_sends_once() -> None:
     transport = RecordingTransport(fail_with=RuntimeError("transport down"))
     callback = RouteExhaustionAlertCallback(transport=transport)
-    await callback.async_pre_call_deployment_hook(
-        _deployment_kwargs("req-transport", deployment_group="smart", deployment_id="dep-smart-order1", order=1),
-        None,
+    request, _ = await _prepare_request(
+        callback,
+        "req-transport",
+        "smart",
+        deployment_group="smart",
+        deployment_id="dep-smart-order1",
+        order=1,
     )
-    response = await callback.async_post_call_failure_hook(
-        {"litellm_call_id": "req-transport", "model": "smart"},
-        ProviderError("upstream failed", status_code=429),
-        None,
-    )
+    response = await request.fail(callback, ProviderError("upstream failed", status_code=429))
     assert isinstance(response, HTTPException)
     assert response.status_code == 429
     assert transport.events == []
@@ -722,17 +884,19 @@ async def test_transport_failure_does_not_break_client_error_and_sends_once() ->
 async def test_non_chat_call_type_is_ignored() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
-    model_info = {"id": "dep-base-order1"}
-    await callback.async_pre_call_deployment_hook(
-        {
-            "litellm_call_id": "req-embedding",
-            "order": 1,
-            "model_info": model_info,
-            "metadata": {"deployment_model_name": "base", "model_group": "base", "model_info": model_info},
-        },
-        "embedding",
-    )
+    logging_obj = SimpleNamespace(litellm_call_id="req-embedding")
+    data = {"litellm_call_id": "req-embedding", "litellm_logging_obj": logging_obj, "model": "base"}
+    await callback.async_pre_call_hook(None, None, data, "embedding")
+    kwargs = {
+        "litellm_call_id": "req-embedding",
+        "litellm_logging_obj": logging_obj,
+        "order": 1,
+        "model_info": {"id": "dep-base-order1"},
+        "metadata": {"deployment_model_name": "base", "model_group": "base"},
+    }
+    await callback.async_pre_call_deployment_hook(kwargs, "embedding")
     assert callback._states == {}
+    assert callback._bindings == {}
     assert transport.events == []
 
 
