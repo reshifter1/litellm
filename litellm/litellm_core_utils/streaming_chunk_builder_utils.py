@@ -1647,7 +1647,20 @@ def _set_hidden_response_cost(response: ModelResponse, response_cost: float) -> 
     hidden_params["response_cost"] = response_cost
 
 
-def _expose_provider_stream_cost(response: ModelResponse, usage: Usage) -> None:
+def _expose_provider_stream_cost(
+    response: ModelResponse, usage: Usage, logging_obj: Optional["Logging"] = None
+) -> None:
+    # Upstream handles other providers' reported usage costs with their own adjustments.
+    provider: Final = _logged_provider(logging_obj)
+    if provider is None:
+        hidden: Final = get_hidden_params(response) or {}
+        provider = hidden.get("custom_llm_provider")
+    if provider is None:
+        model: Final = getattr(response, "model", None)
+        if isinstance(model, str) and "/" in model:
+            provider = model.split("/", 1)[0]
+    if provider != LlmProviders.OPENROUTER.value:
+        return
     cost: Final = getattr(usage, "cost", None)
     if cost is None:
         return
@@ -2091,7 +2104,7 @@ def _assembled_stream_response(
                 count_prompt_tokens=count_prompt_tokens,
             )
             setattr(response, "usage", usage)
-            _expose_provider_stream_cost(response, usage)
+            _expose_provider_stream_cost(response, usage, logging_obj)
 
             # Propagate provider_specific_fields from chunk hidden params when present.
             for chunk in reversed(chunks):
@@ -2139,7 +2152,7 @@ def _assembled_stream_response(
         )
 
         setattr(response, "usage", usage)
-        _expose_provider_stream_cost(response, usage)
+        _expose_provider_stream_cost(response, usage, logging_obj)
 
         # Propagate provider_specific_fields from the last chunk (contains provider
         # metadata like traffic_type set during streaming)

@@ -1252,6 +1252,42 @@ def test_response_cost_calculator_custom_pricing_ignores_upstream_response_cost_
     assert cost == pytest.approx(expected_cost)
 
 
+@pytest.mark.parametrize("entry_point", ("completion_cost", "response_cost_calculator"))
+def test_openrouter_response_cost_header_wins_over_deployment_model_info_pricing(
+    monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    response: Final = ModelResponse(
+        model="openrouter/qa/provider-cost",
+        choices=[Choices(message=Message(content="ok"))],
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    response._hidden_params = {
+        "custom_llm_provider": "openrouter",
+        "additional_headers": {"llm_provider-x-litellm-response-cost": "0.000123"},
+    }
+    if entry_point == "completion_cost":
+        cost = completion_cost(
+            completion_response=response,
+            model="openrouter/qa/provider-cost",
+            custom_llm_provider="openrouter",
+            call_type="completion",
+            custom_pricing=True,
+        )
+    else:
+        cost = response_cost_calculator(
+            response_object=response,
+            model="openrouter/qa/provider-cost",
+            custom_llm_provider="openrouter",
+            call_type="completion",
+            optional_params={},
+            custom_pricing=True,
+        )
+
+    assert cost == pytest.approx(0.000123)
+
+
 def _header_cost_chat_response(additional_headers: dict[str, str]) -> ModelResponse:
     response: Final = ModelResponse(
         model="cc-header-cost-chat",

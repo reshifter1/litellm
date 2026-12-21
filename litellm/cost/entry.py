@@ -104,6 +104,7 @@ from litellm.types.rerank import RerankBilledUnits, RerankResponse
 from litellm.types.utils import (
     CallTypesLiteral,
     LiteLLMRealtimeStreamLoggingObject,
+    LlmProviders,
     ModelInfo,
     PromptTokensDetailsWrapper,
     StandardBuiltInToolsParams,
@@ -244,6 +245,16 @@ def _adjusted_provider_billed_cost(
     return adjusted.cost
 
 
+def _provider_response_cost_applies(custom_llm_provider: str | None, completion_response: object) -> bool:
+    provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) and custom_llm_provider else None
+    if provider == LlmProviders.OPENROUTER.value:
+        return True
+    hidden_params: Final = getattr(completion_response, HIDDEN_PARAMS_ATTR, None)
+    if isinstance(hidden_params, Mapping):
+        return hidden_params.get("custom_llm_provider") == LlmProviders.OPENROUTER.value
+    return False
+
+
 def _header_stated_cost(
     *,
     completion_response: object,
@@ -349,7 +360,16 @@ def completion_cost(
         or custom_cost_per_second is not None
         or requested_model_info_override is not None
     )
-    if not caller_passed_prices:
+    # OpenRouter's provider-reported cost is the legacy streaming-cost patch contract. Keep
+    # honoring it when a deployment carries model_info rates, without overriding explicit
+    # caller-supplied prices.
+    openrouter_reported_cost: Final = (
+        _provider_response_cost_applies(custom_llm_provider, completion_response)
+        and custom_cost_per_token is None
+        and custom_cost_per_second is None
+        and requested_model_info_override is None
+    )
+    if not caller_passed_prices or openrouter_reported_cost:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,
             model=model,

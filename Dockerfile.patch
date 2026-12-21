@@ -6,6 +6,7 @@ FROM ghcr.io/berriai/litellm:v1.114.2@sha256:bbd6a42197374609fba9da8ca2e4a48d96c
 # interpreter version.
 COPY --chown=65532:65532 litellm/images/main.py /tmp/patch/images_main.py
 COPY --chown=65532:65532 litellm/images/utils.py /tmp/patch/images_utils.py
+COPY --chown=65532:65532 litellm/cost/entry.py /tmp/patch/cost_entry.py
 COPY --chown=65532:65532 litellm/litellm_core_utils/streaming_chunk_builder_utils.py /tmp/patch/streaming_chunk_builder_utils.py
 COPY --chown=65532:65532 litellm/llms/openai/image_edit/transformation.py /tmp/patch/openai_image_edit_transformation.py
 COPY --chown=65532:65532 litellm/llms/openai/image_generation/gpt_transformation.py /tmp/patch/openai_image_generation_gpt_transformation.py
@@ -14,6 +15,7 @@ COPY --chown=65532:65532 litellm/types/images/main.py /tmp/patch/images_types_ma
 RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(litellm.__file__))')" && \
     cp /tmp/patch/images_main.py "$LITELLM_DIR/images/main.py" && \
     cp /tmp/patch/images_utils.py "$LITELLM_DIR/images/utils.py" && \
+    cp /tmp/patch/cost_entry.py "$LITELLM_DIR/cost/entry.py" && \
     cp /tmp/patch/streaming_chunk_builder_utils.py "$LITELLM_DIR/litellm_core_utils/streaming_chunk_builder_utils.py" && \
     cp /tmp/patch/openai_image_edit_transformation.py "$LITELLM_DIR/llms/openai/image_edit/transformation.py" && \
     cp /tmp/patch/openai_image_generation_gpt_transformation.py "$LITELLM_DIR/llms/openai/image_generation/gpt_transformation.py" && \
@@ -22,6 +24,7 @@ RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(lite
     python3 -m compileall -q \
         "$LITELLM_DIR/images/main.py" \
         "$LITELLM_DIR/images/utils.py" \
+        "$LITELLM_DIR/cost/entry.py" \
         "$LITELLM_DIR/litellm_core_utils/streaming_chunk_builder_utils.py" \
         "$LITELLM_DIR/llms/openai/image_edit/transformation.py" \
         "$LITELLM_DIR/llms/openai/image_generation/gpt_transformation.py" \

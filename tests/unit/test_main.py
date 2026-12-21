@@ -7881,6 +7881,40 @@ def test_stream_chunk_builder_keeps_provider_reported_usage_cost():
     assert response._hidden_params["response_cost"] == pytest.approx(0.5)
 
 
+def test_stream_chunk_builder_bills_openrouter_provider_cost_over_deployment_pricing():
+    logging_obj: Final = _stream_builder_logging_obj(
+        model="openrouter/qa/provider-cost", custom_llm_provider="openrouter"
+    )
+    logging_obj.litellm_params = {
+        **logging_obj.litellm_params,
+        "custom_llm_provider": "openrouter",
+        "metadata": {
+            "model_info": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002,
+            }
+        },
+    }
+    usage_chunk: Final = _stream_builder_text_chunk("qa/provider-cost", "")
+    usage_chunk.usage = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, cost=0.000123)
+    chunks: Final = [
+        _stream_builder_text_chunk("qa/provider-cost", "Hello ", finish_reason="stop"),
+        usage_chunk,
+    ]
+
+    response: Final = litellm.stream_chunk_builder(
+        chunks=chunks, messages=[{"role": "user", "content": "hi"}], logging_obj=logging_obj
+    )
+
+    assert response is not None
+    assert getattr(response.usage, "cost", None) == pytest.approx(0.000123)
+    assert response._hidden_params["response_cost"] == pytest.approx(0.000123)
+    header_cost: Final = response._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"]
+    assert float(header_cost) == pytest.approx(0.000123)
+    assert logging_obj.cost_breakdown is not None
+    assert logging_obj.cost_breakdown["total_cost"] == pytest.approx(0.000123)
+
+
 @pytest.mark.parametrize("reported_cost", [float("nan"), float("inf")])
 def test_stream_chunk_builder_bills_the_token_price_when_the_provider_cost_is_not_finite(reported_cost: float):
     usage_chunk: Final = _stream_builder_text_chunk("gpt-4o", "")

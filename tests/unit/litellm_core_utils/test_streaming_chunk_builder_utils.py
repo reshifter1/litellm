@@ -3218,3 +3218,70 @@ def test_stream_chunk_builder_sets_provider_cost_header(structured: bool):
     response = stream_chunk_builder(chunks=[chunk1, chunk2])
     assert response is not None
     assert response._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == "0.000123"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_openrouter_streaming_provider_cost_through_router_with_deployment_pricing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    model: Final = "openrouter/qa/qa-provider-cost-model"
+    chunks: Final = (
+        {
+            "id": "chatcmpl-provider-cost",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "qa/qa-provider-cost-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}],
+        },
+        {
+            "id": "chatcmpl-provider-cost",
+            "object": "chat.completion.chunk",
+            "created": 2,
+            "model": "qa/qa-provider-cost-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "cost": 0.000123,
+            },
+        },
+    )
+    sse_body: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    route: Final = respx.post("https://mock-provider.invalid/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=sse_body, headers={"content-type": "text/event-stream"})
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "qa-provider-cost-stream",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": "https://mock-provider.invalid/v1",
+                    "api_key": "sk-test",
+                },
+                "model_info": {
+                    "input_cost_per_token": 0.000001,
+                    "output_cost_per_token": 0.000002,
+                },
+            }
+        ]
+    )
+
+    stream: Final = await router.acompletion(
+        model="qa-provider-cost-stream",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    emitted: Final = [chunk async for chunk in stream]
+
+    assert route.call_count == 1
+    assert emitted[-1].usage is not None
+    assert getattr(emitted[-1].usage, "cost", None) == pytest.approx(0.000123)
+    assert stream._hidden_params["response_cost"] == pytest.approx(0.000123)
+    breakdown: Final = stream.logging_obj.cost_breakdown
+    assert breakdown is not None
+    assert breakdown["total_cost"] == pytest.approx(0.000123)

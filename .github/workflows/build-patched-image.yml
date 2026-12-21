@@ -7,6 +7,7 @@ on:
     paths:
       - "litellm/images/main.py"
       - "litellm/images/utils.py"
+      - "litellm/cost/entry.py"
       - "litellm/litellm_core_utils/streaming_chunk_builder_utils.py"
       - "litellm/llms/openai/image_edit/transformation.py"
       - "litellm/llms/openai/image_generation/gpt_transformation.py"
