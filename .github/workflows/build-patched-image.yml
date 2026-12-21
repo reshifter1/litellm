@@ -1,19 +1,6 @@
 name: Build patched image
 
 on:
-  push:
-    branches:
-      - litellm_internal_staging
-    paths:
-      - "litellm/images/main.py"
-      - "litellm/images/utils.py"
-      - "litellm/cost/entry.py"
-      - "litellm/litellm_core_utils/streaming_chunk_builder_utils.py"
-      - "litellm/llms/openai/image_edit/transformation.py"
-      - "litellm/llms/openai/image_generation/gpt_transformation.py"
-      - "litellm/types/images/main.py"
-      - "Dockerfile.patch"
-      - ".github/workflows/build-patched-image.yml"
   workflow_dispatch:
 
 env:
@@ -47,7 +34,6 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest
             type=sha,prefix=sha-,format=short
 
       - name: Build and push
