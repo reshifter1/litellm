@@ -45,7 +45,10 @@ class GPTImageGenerationConfig(BaseImageGenerationConfig):
         for k in non_default_params:
             if k not in optional_params:
                 if k in supported_params:
-                    optional_params[k] = non_default_params[k]
+                    value: object = non_default_params[k]
+                    if k == "moderation" and (value is None or (isinstance(value, str) and not value.strip())):
+                        continue
+                    optional_params[k] = value
                 elif drop_params:
                     pass
                 else:

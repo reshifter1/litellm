@@ -60,12 +60,22 @@ def _as_upload_tuple(upload: object) -> tuple[object, ...] | None:
     return _UPLOAD_TUPLE.validate_python(raw)
 
 
+def _is_empty_upload(upload: object) -> bool:
+    if upload is None:
+        return True
+    if isinstance(upload, bytes):
+        return not upload
+    if isinstance(upload, str):
+        return not upload.strip()
+    return False
+
+
 def _first_upload(upload: object) -> object:
     raw: Final[object] = upload
     if not isinstance(upload, list):
         return upload
     uploads: Final = _UPLOAD_LIST.validate_python(raw)
-    return uploads[0] if uploads else None
+    return next((item for item in uploads if not _is_empty_upload(item)), None)
 
 
 def _build_upload_part(upload: object, default_name: str) -> tuple[object, ...]:
@@ -113,6 +123,7 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
             "markup",
             "mask",
             "model",
+            "moderation",
             "n",
             "quality",
             "response_format",
@@ -171,10 +182,15 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
         to support multiple images (e.g., for gpt-image-1).
         """
         # Build request params, only including non-None values
+        optional_request_params: Final = {
+            key: value
+            for key, value in image_edit_optional_request_params.items()
+            if not ImageEditRequestUtils.is_empty_optional_param(key, value)
+        }
         request_dict: Final = MappingProxyType[str, object](
             {
                 **({"model": model} if model else {}),
-                **image_edit_optional_request_params,
+                **optional_request_params,
                 **({"image": image} if image is not None else {}),
                 **({"prompt": prompt} if prompt is not None else {}),
             }

@@ -145,7 +145,9 @@ class ImageEditRequestUtils:
         filtered_optional_params: Final = {
             param: value
             for param, value in image_edit_optional_params.items()
-            if param not in satisfied_params and param not in (additional_drop_params or ())
+            if param not in satisfied_params
+            and param not in (additional_drop_params or ())
+            and not ImageEditRequestUtils.is_empty_optional_param(param, value)
         }
 
         unsupported_params: Final = [param for param in filtered_optional_params if param not in supported_params]
@@ -176,6 +178,12 @@ class ImageEditRequestUtils:
         return reduce(partial(_fold_bracket_form_field, drop_params=drop_params), fields, initial)
 
     @staticmethod
+    def is_empty_optional_param(param: str, value: object) -> bool:
+        return param in ("moderation", "input_fidelity") and (
+            value is None or (isinstance(value, str) and not value.strip())
+        )
+
+    @staticmethod
     def get_requested_image_edit_optional_param(
         params: Mapping[str, object],
         provider_supported_params: Collection[str] = (),
@@ -192,7 +200,11 @@ class ImageEditRequestUtils:
         valid_keys: Final = frozenset(get_type_hints(ImageEditOptionalRequestParams)) | frozenset(
             provider_supported_params
         )
-        filtered_params: Final = {k: v for k, v in params.items() if k in valid_keys and v is not None}
+        filtered_params: Final = {
+            k: v
+            for k, v in params.items()
+            if k in valid_keys and v is not None and not ImageEditRequestUtils.is_empty_optional_param(k, v)
+        }
         return cast(ImageEditOptionalRequestParams, filtered_params)
 
     @staticmethod

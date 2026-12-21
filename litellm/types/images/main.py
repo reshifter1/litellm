@@ -17,6 +17,7 @@ class ImageEditOptionalRequestParams(TypedDict, total=False):
     input_fidelity: Literal["high", "low"] | None
     markup: ReadOnly[FileTypes | list[FileTypes] | None]  # mutable-ok: a tuple is one upload, a list is several
     mask: str | None
+    moderation: Literal["auto", "low"] | None
     n: int | None
     quality: Literal["high", "medium", "low", "standard", "auto"] | None
     response_format: Literal["url", "b64_json"] | None

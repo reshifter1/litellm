@@ -1,0 +1,28 @@
+FROM ghcr.io/berriai/litellm:v1.114.2@sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3
+
+# The base image ships litellm in /app/litellm and in the venv site-packages.
+# The litellm console script imports from the venv, so overlay the current
+# source files onto that copy resolved at build time instead of hardcoding the
+# interpreter version.
+COPY --chown=65532:65532 litellm/images/main.py /tmp/patch/images_main.py
+COPY --chown=65532:65532 litellm/images/utils.py /tmp/patch/images_utils.py
+COPY --chown=65532:65532 litellm/litellm_core_utils/streaming_chunk_builder_utils.py /tmp/patch/streaming_chunk_builder_utils.py
+COPY --chown=65532:65532 litellm/llms/openai/image_edit/transformation.py /tmp/patch/openai_image_edit_transformation.py
+COPY --chown=65532:65532 litellm/llms/openai/image_generation/gpt_transformation.py /tmp/patch/openai_image_generation_gpt_transformation.py
+COPY --chown=65532:65532 litellm/types/images/main.py /tmp/patch/images_types_main.py
+
+RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(litellm.__file__))')" && \
+    cp /tmp/patch/images_main.py "$LITELLM_DIR/images/main.py" && \
+    cp /tmp/patch/images_utils.py "$LITELLM_DIR/images/utils.py" && \
+    cp /tmp/patch/streaming_chunk_builder_utils.py "$LITELLM_DIR/litellm_core_utils/streaming_chunk_builder_utils.py" && \
+    cp /tmp/patch/openai_image_edit_transformation.py "$LITELLM_DIR/llms/openai/image_edit/transformation.py" && \
+    cp /tmp/patch/openai_image_generation_gpt_transformation.py "$LITELLM_DIR/llms/openai/image_generation/gpt_transformation.py" && \
+    cp /tmp/patch/images_types_main.py "$LITELLM_DIR/types/images/main.py" && \
+    rm -rf /tmp/patch && \
+    python3 -m compileall -q \
+        "$LITELLM_DIR/images/main.py" \
+        "$LITELLM_DIR/images/utils.py" \
+        "$LITELLM_DIR/litellm_core_utils/streaming_chunk_builder_utils.py" \
+        "$LITELLM_DIR/llms/openai/image_edit/transformation.py" \
+        "$LITELLM_DIR/llms/openai/image_generation/gpt_transformation.py" \
+        "$LITELLM_DIR/types/images/main.py"

@@ -1245,7 +1245,6 @@ def test_the_rebuilt_response_keeps_the_upstream_cost_a_stamped_usage_chunk_save
     )
 
 
-
 def _perplexity_usage_chunk(cost: Mapping[str, float], finish_reason: str | None) -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl-pplx",
@@ -1285,6 +1284,7 @@ def test_a_provider_usage_key_named_like_the_dropped_cost_flag_keeps_the_stream_
 
     assert response is not None
     assert getattr(response.usage, "cost", None) == 0.00371
+
 
 def test_stream_chunk_builder_tolerates_trailing_chunk_without_choices():
     """Regression for https://github.com/BerriAI/litellm/issues/32051
@@ -2862,7 +2862,9 @@ def test_stream_chunk_builder_carries_the_bedrock_guardrail_trace_and_records_it
     assert entry["guardrail_cost"] == pytest.approx(2 * 0.00015)
 
 
-def _vllm_chat_chunk(index: int, content: str, finish_reason: str | None = None, **fields: object) -> ModelResponseStream:
+def _vllm_chat_chunk(
+    index: int, content: str, finish_reason: str | None = None, **fields: object
+) -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl-1",
         created=1,
@@ -2916,14 +2918,13 @@ def test_stream_chunk_builder_keeps_null_vllm_fields_and_adds_none_for_other_pro
             _vllm_chat_chunk(0, "", "stop", stop_reason=None, token_ids=None),
         ]
     )
-    other_built: Final = stream_chunk_builder(
-        chunks=[_vllm_chat_chunk(0, "hi"), _vllm_chat_chunk(0, "", "stop")]
-    )
+    other_built: Final = stream_chunk_builder(chunks=[_vllm_chat_chunk(0, "hi"), _vllm_chat_chunk(0, "", "stop")])
 
     assert vllm_built is not None and other_built is not None
-    assert {
-        field: vllm_built.model_dump()["choices"][0][field] for field in ("stop_reason", "token_ids")
-    } == {"stop_reason": None, "token_ids": None}
+    assert {field: vllm_built.model_dump()["choices"][0][field] for field in ("stop_reason", "token_ids")} == {
+        "stop_reason": None,
+        "token_ids": None,
+    }
     assert {"stop_reason", "token_ids"}.isdisjoint(other_built.model_dump()["choices"][0])
 
 
@@ -3114,7 +3115,9 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
     attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
 
     def _refusal_cost(iterations: list[dict[str, object]]) -> float:
-        usage: Final = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
+        usage: Final = Usage(
+            completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations)
+        )
         usage.iterations = iterations
         chunk: Final = ModelResponseStream(
             id="chatcmpl-1",
@@ -3140,3 +3143,78 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
 
     assert _refusal_cost([attempt]) == 0
     assert _refusal_cost([attempt, attempt]) > 0
+
+
+def test_calculate_usage_preserves_provider_cost():
+    chunk1 = ModelResponseStream(
+        id="chatcmpl-cost-1",
+        created=1745513206,
+        model="openrouter/deepseek/deepseek-chat",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                finish_reason=None,
+                index=0,
+                delta=Delta(content="hi", role="assistant"),
+            )
+        ],
+        stream_options={"include_usage": True},
+    )
+    chunk2 = ModelResponseStream(
+        id="chatcmpl-cost-1",
+        created=1745513207,
+        model="openrouter/deepseek/deepseek-chat",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                finish_reason="stop",
+                index=0,
+                delta=Delta(content=None, role=None),
+            )
+        ],
+        stream_options={"include_usage": True},
+        usage=Usage(completion_tokens=27, prompt_tokens=50, total_tokens=77, cost=0.000123),
+    )
+    chunks = [chunk1, chunk2]
+    processor = ChunkProcessor(chunks=chunks)
+
+    usage = processor.calculate_usage(chunks=chunks, model="openrouter/deepseek/deepseek-chat", completion_output="hi")
+
+    assert usage.cost == 0.000123
+
+
+@pytest.mark.parametrize("structured", (False, True), ids=("text", "structured"))
+def test_stream_chunk_builder_sets_provider_cost_header(structured: bool):
+    chunk1 = ModelResponseStream(
+        id="chatcmpl-cost-2",
+        created=1,
+        model="openrouter/deepseek/deepseek-chat",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                finish_reason=None,
+                index=0,
+                delta=Delta(content="hi", role="assistant", reasoning_content="thinking" if structured else None),
+            )
+        ],
+        stream_options={"include_usage": True},
+    )
+    chunk2 = ModelResponseStream(
+        id="chatcmpl-cost-2",
+        created=2,
+        model="openrouter/deepseek/deepseek-chat",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                finish_reason="stop",
+                index=0,
+                delta=Delta(content=None, role=None),
+            )
+        ],
+        stream_options={"include_usage": True},
+        usage=Usage(completion_tokens=27, prompt_tokens=50, total_tokens=77, cost=0.000123),
+    )
+
+    response = stream_chunk_builder(chunks=[chunk1, chunk2])
+    assert response is not None
+    assert response._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == "0.000123"

@@ -1647,6 +1647,15 @@ def _set_hidden_response_cost(response: ModelResponse, response_cost: float) -> 
     hidden_params["response_cost"] = response_cost
 
 
+def _expose_provider_stream_cost(response: ModelResponse, usage: Usage) -> None:
+    cost: Final = getattr(usage, "cost", None)
+    if cost is None:
+        return
+    if "additional_headers" not in response.hidden_params:
+        response.hidden_params["additional_headers"] = {}
+    response.hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] = str(cost)
+
+
 def _set_stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> None:
@@ -2082,6 +2091,7 @@ def _assembled_stream_response(
                 count_prompt_tokens=count_prompt_tokens,
             )
             setattr(response, "usage", usage)
+            _expose_provider_stream_cost(response, usage)
 
             # Propagate provider_specific_fields from chunk hidden params when present.
             for chunk in reversed(chunks):
@@ -2129,6 +2139,7 @@ def _assembled_stream_response(
         )
 
         setattr(response, "usage", usage)
+        _expose_provider_stream_cost(response, usage)
 
         # Propagate provider_specific_fields from the last chunk (contains provider
         # metadata like traffic_type set during streaming)

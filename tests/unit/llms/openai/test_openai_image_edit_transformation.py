@@ -23,12 +23,20 @@ def image_edit_config() -> OpenAIImageEditConfig:
 @pytest.mark.parametrize("config", [OpenAIImageEditConfig(), AzureImageEditConfig()])
 def test_transform_image_edit_response_retains_svg_authoring_usage(config: OpenAIImageEditConfig) -> None:
     svg_usage: Final = {
-        "model": "gpt-6.2-sol", "input_tokens": 10, "output_tokens": 20,
-        "reasoning_tokens": 5, "total_tokens": 30,
+        "model": "gpt-6.2-sol",
+        "input_tokens": 10,
+        "output_tokens": 20,
+        "reasoning_tokens": 5,
+        "total_tokens": 30,
     }
     logging_obj: Final = Logging(
-        model="gpt-image-2.6-flare", messages=[], stream=False, call_type="image_edit",
-        start_time=datetime(2026, 1, 1), litellm_call_id="svg-edit", function_id="svg-edit",
+        model="gpt-image-2.6-flare",
+        messages=[],
+        stream=False,
+        call_type="image_edit",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="svg-edit",
+        function_id="svg-edit",
     )
     result: Final = config.transform_image_edit_response(
         model="gpt-image-2.6-flare",
@@ -665,3 +673,413 @@ async def test_aimage_edit_reads_path_uploads_into_multipart_files(tmp_path: Pat
     assert b'name="markup"; filename="' + expected_markup_name + b'"' in body
     assert body.count(png) == 3
     assert str(tmp_path).encode() not in body
+
+
+def _multipart_request_parts(
+    request: httpx.Request,
+) -> tuple[dict[str, str], list[tuple[str, str, str, bytes]]]:
+    from email.parser import BytesParser
+    from email.policy import HTTP
+
+    envelope: Final = f"content-type: {request.headers['content-type']}\r\n\r\n".encode() + request.content
+    message: Final = BytesParser(policy=HTTP).parsebytes(envelope)
+    assert message.is_multipart()
+    fields: dict[str, str] = {}
+    files: list[tuple[str, str, str, bytes]] = []
+    for part in message.iter_parts():
+        name: Final = part.get_param("name", header="content-disposition")
+        payload: Final = part.get_payload(decode=True)
+        assert isinstance(name, str)
+        assert isinstance(payload, bytes)
+        if filename := part.get_filename():
+            files.append((name, filename, part.get_content_type(), payload))
+        else:
+            fields[name] = payload.decode()
+    return fields, files
+
+
+def test_moderation_follows_edit_schema_supported_params_and_mapping() -> None:
+    from typing import get_type_hints
+
+    from litellm.types.images.main import ImageEditOptionalRequestParams
+
+    hints: Final = get_type_hints(ImageEditOptionalRequestParams)
+    assert "moderation" in hints
+    assert "input_fidelity" in hints
+
+    config: Final = OpenAIImageEditConfig()
+    supported: Final = config.get_supported_openai_params(model="gpt-image-2")
+    assert {
+        "background",
+        "moderation",
+        "input_fidelity",
+        "mask",
+        "n",
+        "quality",
+        "response_format",
+        "size",
+        "user",
+    } <= set(supported)
+
+    for moderation in ("auto", "low"):
+        requested: Final = {
+            "background": "auto",
+            "input_fidelity": "high",
+            "moderation": moderation,
+            "n": 1,
+            "quality": "high",
+            "response_format": "b64_json",
+            "size": "1024x1280",
+            "user": "synthetic-user",
+        }
+        filtered: Final = ImageEditRequestUtils.get_requested_image_edit_optional_param(requested)
+        assert filtered == requested
+        selected: Final = ImageEditRequestUtils.get_optional_params_image_edit(
+            model="gpt-image-2",
+            image_edit_provider_config=config,
+            image_edit_optional_params=filtered,
+            drop_params=False,
+        )
+        assert selected == requested
+        assert config.map_openai_params(filtered, "gpt-image-2", False) == requested
+
+
+@pytest.mark.parametrize(
+    "params",
+    (
+        {"moderation": ""},
+        {"moderation": "   "},
+        {"moderation": None},
+        {"input_fidelity": None},
+        {"input_fidelity": ""},
+        {},
+    ),
+)
+def test_blank_moderation_and_missing_input_fidelity_are_not_added(params: Dict[str, object]) -> None:
+    config: Final = OpenAIImageEditConfig()
+    filtered: Final = ImageEditRequestUtils.get_requested_image_edit_optional_param(params)
+    assert filtered == {}
+    selected: Final = ImageEditRequestUtils.get_optional_params_image_edit(
+        model="gpt-image-2",
+        image_edit_provider_config=config,
+        image_edit_optional_params=filtered,
+        drop_params=False,
+    )
+    assert selected == {}
+    assert config.map_openai_params(filtered, "gpt-image-2", False) == {}
+
+
+@pytest.mark.parametrize("fidelity", ("high", "low"))
+def test_explicit_input_fidelity_is_preserved(fidelity: str) -> None:
+    requested: Final = ImageEditRequestUtils.get_requested_image_edit_optional_param(
+        {"input_fidelity": fidelity, "moderation": "low"}
+    )
+    assert requested == {"input_fidelity": fidelity, "moderation": "low"}
+
+
+def test_transform_image_edit_request_keeps_image_order_mask_and_fields(
+    image_edit_config: OpenAIImageEditConfig, tmp_path: Path
+) -> None:
+    png_header: Final = b"\x89PNG\r\n\x1a\n"
+    first: Final = png_header + b"first-reference"
+    second: Final = png_header + b"second-reference"
+    mask_bytes: Final = png_header + b"mask-reference"
+    mask_path: Final = tmp_path / "uploaded-mask.png"
+    mask_path.write_bytes(mask_bytes)
+    optional: Final = {
+        "background": "auto",
+        "input_fidelity": "low",
+        "mask": [None, b"", "ignored"],
+        "moderation": "low",
+        "n": 1,
+        "quality": "high",
+        "response_format": "b64_json",
+        "size": "1024x1280",
+        "user": "synthetic-user",
+    }
+    with mask_path.open("rb") as mask_reader:
+        optional["mask"] = [None, b"", mask_reader]
+        data, files = image_edit_config.transform_image_edit_request(
+            model="gpt-image-2",
+            prompt="synthetic prompt",
+            image=[first, None, second],
+            image_edit_optional_request_params=optional,
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert mask_reader.tell() == 0
+        mask_reader.seek(0)
+        assert mask_reader.read() == mask_bytes
+
+    assert data == {
+        "background": "auto",
+        "input_fidelity": "low",
+        "moderation": "low",
+        "model": "gpt-image-2",
+        "n": 1,
+        "prompt": "synthetic prompt",
+        "quality": "high",
+        "response_format": "b64_json",
+        "size": "1024x1280",
+        "user": "synthetic-user",
+    }
+    assert files[:2] == [
+        ("image[]", ("image.png", first, "image/png")),
+        ("image[]", ("image.png", second, "image/png")),
+    ]
+    assert [part for part in files if part[0] == "image[]"] == [
+        ("image[]", ("image.png", first, "image/png")),
+        ("image[]", ("image.png", second, "image/png")),
+    ]
+    mask_parts: Final = [part for part in files if part[0] == "mask"]
+    assert len(mask_parts) == 1
+    mask_part: Final = mask_parts[0][1]
+    assert mask_part[0] == "uploaded-mask.png"
+    assert mask_part[2] == "image/png"
+    assert getattr(mask_part[1], "name", None) == str(mask_path)
+
+
+@pytest.mark.parametrize("mask_value", (None, []))
+def test_transform_image_edit_request_omits_absent_mask_and_optional_blanks(
+    image_edit_config: OpenAIImageEditConfig, mask_value: object
+) -> None:
+    data, files = image_edit_config.transform_image_edit_request(
+        model="gpt-image-2",
+        prompt="synthetic prompt",
+        image=b"\x89PNG\r\n\x1a\nonly-image",
+        image_edit_optional_request_params={
+            "mask": mask_value,
+            "moderation": "",
+            "input_fidelity": None,
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert data == {"model": "gpt-image-2", "prompt": "synthetic prompt"}
+    assert files == [("image[]", ("image.png", b"\x89PNG\r\n\x1a\nonly-image", "image/png"))]
+
+
+@pytest.mark.asyncio
+async def test_image_edit_outgoing_multipart_and_response_contract() -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    png_header: Final = b"\x89PNG\r\n\x1a\n"
+    first: Final = png_header + b"first-reference"
+    second: Final = png_header + b"second-reference"
+    mask: Final = png_header + b"mask-reference"
+    captured: list[httpx.Request] = []
+    reply: Final = {
+        "created": 1,
+        "data": [{"b64_json": "ZWRpdGVkLWltYWdl"}],
+        "usage": {
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "total_tokens": 7,
+            "input_tokens_details": {"image_tokens": 2, "text_tokens": 1},
+        },
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        request.read()
+        captured.append(request)
+        return httpx.Response(200, json=reply)
+
+    result: Final = await litellm.aimage_edit(
+        model="openai/gpt-image-2",
+        prompt="synthetic prompt",
+        image=[first, None, second],
+        mask=[None, b"", mask],
+        moderation="low",
+        input_fidelity="high",
+        n=1,
+        size="1024x1280",
+        quality="high",
+        background="auto",
+        response_format="b64_json",
+        user="synthetic-user",
+        api_key="synthetic-key",
+        api_base="https://provider.test/v1/",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+
+    assert len(captured) == 1
+    request: Final = captured[0]
+    assert request.method == "POST"
+    assert request.url.path == "/v1/images/edits"
+    assert request.headers["authorization"] == "Bearer synthetic-key"
+    assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+    fields, files = _multipart_request_parts(request)
+    assert fields == {
+        "background": "auto",
+        "input_fidelity": "high",
+        "model": "gpt-image-2",
+        "moderation": "low",
+        "n": "1",
+        "prompt": "synthetic prompt",
+        "quality": "high",
+        "response_format": "b64_json",
+        "size": "1024x1280",
+        "user": "synthetic-user",
+    }
+    assert files == [
+        ("image[]", "image.png", "image/png", first),
+        ("image[]", "image.png", "image/png", second),
+        ("mask", "mask.png", "image/png", mask),
+    ]
+    assert result.data is not None and len(result.data) == 1
+    assert result.data[0].b64_json == "ZWRpdGVkLWltYWdl"
+    assert result.usage is not None
+    assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.total_tokens) == (3, 4, 7)
+
+
+@pytest.mark.asyncio
+async def test_image_edit_outgoing_multipart_uses_buffered_reader_file_names(tmp_path: Path) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    png_header: Final = b"\x89PNG\r\n\x1a\n"
+    image_bytes: Final = png_header + b"reader-image"
+    mask_bytes: Final = png_header + b"reader-mask"
+    image_path: Final = tmp_path / "source-image.png"
+    mask_path: Final = tmp_path / "source-mask.png"
+    image_path.write_bytes(image_bytes)
+    mask_path.write_bytes(mask_bytes)
+    captured: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        request.read()
+        captured.append(request)
+        return httpx.Response(200, json={"created": 1, "data": [{"b64_json": "aW1n"}]})
+
+    with image_path.open("rb") as image_reader, mask_path.open("rb") as mask_reader:
+        await litellm.aimage_edit(
+            model="openai/gpt-image-2",
+            prompt="synthetic prompt",
+            image=[image_reader],
+            mask=[None, mask_reader],
+            api_key="synthetic-key",
+            api_base="https://provider.test/v1",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+        )
+
+    assert len(captured) == 1
+    fields, files = _multipart_request_parts(captured[0])
+    assert fields["model"] == "gpt-image-2"
+    assert files == [
+        ("image[]", "source-image.png", "image/png", image_bytes),
+        ("mask", "source-mask.png", "image/png", mask_bytes),
+    ]
+    assert str(tmp_path).encode() not in captured[0].content
+
+
+@pytest.mark.parametrize("blank_moderation", ("", "   ", None))
+def test_image_edit_outgoing_omits_blank_moderation_and_missing_input_fidelity(blank_moderation: str | None) -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    captured: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        request.read()
+        captured.append(request)
+        return httpx.Response(200, json={"created": 1, "data": [{"b64_json": "aW1n"}]})
+
+    litellm.image_edit(
+        model="openai/gpt-image-2",
+        prompt="synthetic prompt",
+        image=b"\x89PNG\r\n\x1a\nonly-image",
+        moderation=blank_moderation,
+        input_fidelity=None,
+        api_key="synthetic-key",
+        api_base="https://provider.test/v1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+    )
+
+    fields, files = _multipart_request_parts(captured[0])
+    assert "moderation" not in fields
+    assert "input_fidelity" not in fields
+    assert fields["model"] == "gpt-image-2"
+    assert fields["prompt"] == "synthetic prompt"
+    assert files == [("image[]", "image.png", "image/png", b"\x89PNG\r\n\x1a\nonly-image")]
+
+
+def test_image_edit_preserves_provider_error_status_and_does_not_log_content(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+    from unittest.mock import MagicMock
+
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    prompt_marker: Final = "PROMPT_SECRET_MARKER"
+    image_marker: Final = b"IMAGE_SECRET_MARKER"
+    captured: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        request.read()
+        captured.append(request)
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "synthetic provider error",
+                    "type": "image_generation_user_error",
+                    "code": "moderation_blocked",
+                }
+            },
+        )
+
+    with caplog.at_level(logging.ERROR), pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.image_edit(
+            model="openai/gpt-image-2",
+            prompt=prompt_marker,
+            image=b"\x89PNG\r\n\x1a\n" + image_marker,
+            api_key="synthetic-key",
+            api_base="https://provider.test/v1",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        )
+
+    error: Final = exc_info.value
+    assert error.status_code == 400
+    assert "synthetic provider error" in str(error)
+    assert prompt_marker not in str(error)
+    assert image_marker.decode() not in str(error)
+    assert prompt_marker not in caplog.text
+    assert image_marker.decode() not in caplog.text
+    assert len(captured) == 1
+
+    from litellm.llms.openai.common_utils import OpenAIError
+
+    config: Final = OpenAIImageEditConfig()
+    with pytest.raises(OpenAIError, match="upstream bad gateway") as response_error:
+        config.transform_image_edit_response(
+            model="gpt-image-2",
+            raw_response=httpx.Response(502, content=b"upstream bad gateway"),
+            logging_obj=MagicMock(),
+        )
+    assert response_error.value.status_code == 502
+
+
+def test_image_edit_key_and_base_url_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    config: Final = OpenAIImageEditConfig()
+    monkeypatch.setattr(litellm, "api_key", "global-key")
+    monkeypatch.setattr(litellm, "openai_key", "openai-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+
+    assert config.validate_environment({}, "gpt-image-2", api_key="arg-key") == {"Authorization": "Bearer arg-key"}
+    assert config.validate_environment({}, "gpt-image-2") == {"Authorization": "Bearer global-key"}
+    monkeypatch.setattr(litellm, "api_key", None)
+    assert config.validate_environment({}, "gpt-image-2") == {"Authorization": "Bearer openai-key"}
+    monkeypatch.setattr(litellm, "openai_key", None)
+    assert config.validate_environment({}, "gpt-image-2") == {"Authorization": "Bearer env-key"}
+
+    monkeypatch.setattr(litellm, "api_base", "https://global.example/v1/")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://env-base.example/v1/")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://env-api-base.example/v1/")
+    assert config.get_complete_url("gpt-image-2", "https://arg.example/v1/", {}) == (
+        "https://arg.example/v1/images/edits"
+    )
+    assert config.get_complete_url("gpt-image-2", None, {}) == "https://global.example/v1/images/edits"
+    monkeypatch.setattr(litellm, "api_base", None)
+    assert config.get_complete_url("gpt-image-2", None, {}) == "https://env-base.example/v1/images/edits"
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    assert config.get_complete_url("gpt-image-2", None, {}) == "https://env-api-base.example/v1/images/edits"
+    monkeypatch.delenv("OPENAI_API_BASE")
+    assert config.get_complete_url("gpt-image-2", None, {}) == "https://api.openai.com/v1/images/edits"
