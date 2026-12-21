@@ -2,6 +2,7 @@ import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from litellm._logging import verbose_proxy_logger
@@ -52,9 +53,16 @@ def _coerce_status_code(value: object) -> int | None:
 def _effective_exception(exception: BaseException) -> BaseException:
     from litellm.exceptions import MidStreamFallbackError
 
-    if isinstance(exception, MidStreamFallbackError) and isinstance(exception.original_exception, BaseException):
-        return exception.original_exception
-    return exception
+    current: BaseException = exception
+    seen: set[int] = set()
+    while (
+        isinstance(current, MidStreamFallbackError)
+        and isinstance(current.original_exception, BaseException)
+        and id(current) not in seen
+    ):
+        seen.add(id(current))
+        current = current.original_exception
+    return current
 
 
 def _extract_status_code(exception: BaseException) -> int | None:
@@ -70,6 +78,41 @@ def _extract_status_code(exception: BaseException) -> int | None:
 def _exception_outcome(exception: BaseException) -> tuple[int | None, str | None]:
     effective = _effective_exception(exception)
     return _extract_status_code(effective), _safe_error_type(type(effective).__name__)
+
+
+def _stream_failure_types(exception: BaseException) -> tuple[list[str], bool, str | None]:
+    from litellm.exceptions import MidStreamFallbackError
+
+    final_wrapper: MidStreamFallbackError | None = None
+    if isinstance(exception, MidStreamFallbackError):
+        final_wrapper = exception
+    else:
+        for candidate in (getattr(exception, "__cause__", None), getattr(exception, "__context__", None)):
+            if isinstance(candidate, MidStreamFallbackError) and candidate.original_exception is exception:
+                final_wrapper = candidate
+                break
+    stream_origin = final_wrapper is not None
+    final_type = _safe_error_type(type(_effective_exception(exception)).__name__) if stream_origin else None
+    skip_id = id(final_wrapper) if final_wrapper is not None else None
+    collected: list[str] = []
+    seen: set[int] = set()
+
+    def walk(obj: object) -> None:
+        if not isinstance(obj, BaseException) or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        for child in (getattr(obj, "__context__", None), getattr(obj, "__cause__", None)):
+            if isinstance(child, BaseException):
+                walk(child)
+        if isinstance(obj, MidStreamFallbackError) and id(obj) != skip_id:
+            inner_type = _safe_error_type(type(_effective_exception(obj)).__name__)
+            if inner_type is not None:
+                collected.append(inner_type)
+
+    walk(exception)
+    if stream_origin and final_type is not None:
+        collected.append(final_type)
+    return collected, stream_origin, final_type
 
 
 def _as_mapping(value: object) -> Mapping[str, object] | None:
@@ -270,13 +313,6 @@ class _RequestState:
     updated_at: float = 0.0
 
 
-@dataclass
-class _RequestBinding:
-    data: object
-    token: str
-    updated_at: float
-
-
 class RouteExhaustionAlertCallback(CustomLogger):
     _TOKEN_ATTRIBUTE = "_route_exhaustion_request_token"
 
@@ -294,8 +330,9 @@ class RouteExhaustionAlertCallback(CustomLogger):
         self._state_ttl_seconds = state_ttl_seconds
         self._clock = clock
         self._states: dict[str, _RequestState] = {}
-        self._bindings: dict[int, _RequestBinding] = {}
-        self._binding_ids_by_token: dict[str, int] = {}
+        self._request_token: ContextVar[str | None] = ContextVar(
+            f"route_exhaustion_request_token_{id(self)}", default=None
+        )
 
     def _now(self) -> float:
         return float(self._clock())
@@ -313,35 +350,30 @@ class RouteExhaustionAlertCallback(CustomLogger):
         except Exception:
             return False
 
-    def _binding_token_for_data(self, data: object) -> str | None:
-        mapping = _as_mapping(data)
-        if mapping is not None:
-            token = self._token_from_logging_obj(mapping.get("litellm_logging_obj"))
-            if token is not None:
-                return token
-        binding = self._bindings.get(id(data))
-        if binding is not None and binding.data is data:
-            return binding.token
-        return None
+    def _candidate_request_tokens(self, data: object = None) -> list[str]:
+        tokens: list[str] = []
+        context_token = self._request_token.get()
+        if context_token is not None:
+            tokens.append(context_token)
+        if isinstance(data, Mapping):
+            logging_token = self._token_from_logging_obj(data.get("litellm_logging_obj"))
+            if logging_token is not None and logging_token not in tokens:
+                tokens.append(logging_token)
+        return tokens
 
-    def _touch_binding(self, token: str, now: float) -> None:
-        data_id = self._binding_ids_by_token.get(token)
-        if data_id is not None:
-            binding = self._bindings.get(data_id)
-            if binding is not None and binding.token == token:
-                binding.updated_at = now
+    def _token_for_active_state(self, data: object = None) -> tuple[str | None, _RequestState | None]:
+        tokens = self._candidate_request_tokens(data)
+        for token in tokens:
+            state = self._states.get(token)
+            if state is not None:
+                return token, state
+        return (tokens[0] if tokens else None), None
 
-    def _drop_binding(self, token: str) -> None:
-        data_id = self._binding_ids_by_token.pop(token, None)
-        if data_id is None:
-            return
-        binding = self._bindings.get(data_id)
-        if binding is not None and binding.token == token:
-            self._bindings.pop(data_id, None)
+    def _clear_request_token(self) -> None:
+        self._request_token.set(None)
 
     def _drop_request(self, token: str) -> None:
         self._states.pop(token, None)
-        self._drop_binding(token)
 
     def _prune(self, now: float, keep: str | None = None) -> None:
         expired_states = [
@@ -350,16 +382,7 @@ class RouteExhaustionAlertCallback(CustomLogger):
             if token != keep and now - state.updated_at > self._state_ttl_seconds
         ]
         for token in expired_states:
-            self._drop_request(token)
-        expired_bindings = [
-            data_id
-            for data_id, binding in tuple(self._bindings.items())
-            if binding.token != keep and now - binding.updated_at > self._state_ttl_seconds
-        ]
-        for data_id in expired_bindings:
-            binding = self._bindings.pop(data_id, None)
-            if binding is not None and self._binding_ids_by_token.get(binding.token) == data_id:
-                self._binding_ids_by_token.pop(binding.token, None)
+            self._states.pop(token, None)
 
     def _is_target_group(self, value: object) -> bool:
         return isinstance(value, str) and value.strip() in self._target_groups
@@ -408,6 +431,8 @@ class RouteExhaustionAlertCallback(CustomLogger):
                 continue
             deployment_id = _safe_label(mapping.get("deployment_id"))
             error_type = _safe_error_type(mapping.get("exception_type"))
+            if error_type == "MidStreamFallbackError":
+                error_type = None
             if deployment_id is None:
                 continue
             for attempt in reversed(state.attempts):
@@ -425,22 +450,18 @@ class RouteExhaustionAlertCallback(CustomLogger):
         call_type: object,
     ) -> object | None:
         if not _is_chat_call_type(call_type):
+            self._clear_request_token()
             return None
         data_mapping = _as_mapping(data)
         if data_mapping is None:
+            self._clear_request_token()
             return None
+        token = uuid.uuid4().hex
+        self._request_token.set(token)
         logging_obj = data_mapping.get("litellm_logging_obj")
-        if logging_obj is None:
-            return None
-        token = self._token_from_logging_obj(logging_obj)
-        if token is None:
-            token = uuid.uuid4().hex
-            if not self._bind_logging_obj(logging_obj, token):
-                return None
-        now = self._now()
-        self._prune(now, keep=token)
-        self._bindings[id(data)] = _RequestBinding(data=data, token=token, updated_at=now)
-        self._binding_ids_by_token[token] = id(data)
+        if logging_obj is not None:
+            self._bind_logging_obj(logging_obj, token)
+        self._prune(self._now(), keep=token)
         return None
 
     async def async_pre_call_deployment_hook(
@@ -452,7 +473,9 @@ class RouteExhaustionAlertCallback(CustomLogger):
         resolved_group = _safe_label(metadata.get("deployment_model_name"))
         if resolved_group is None or not self._is_target_group(resolved_group):
             return None
-        token = self._token_from_logging_obj(kwargs.get("litellm_logging_obj"))
+        tokens = self._candidate_request_tokens(kwargs)
+        matching_token = next((candidate for candidate in tokens if candidate in self._states), None)
+        token = matching_token or self._request_token.get() or (tokens[0] if tokens else None)
         if token is None:
             return None
         now = self._now()
@@ -476,7 +499,6 @@ class RouteExhaustionAlertCallback(CustomLogger):
         deployment_id = self._deployment_id(kwargs, metadata)
         state.attempts.append(_AttemptRecord(deployment_id=deployment_id, order=len(state.attempts) + 1))
         state.updated_at = now
-        self._touch_binding(token, now)
         return None
 
     def _record_attempt_outcome(
@@ -518,7 +540,6 @@ class RouteExhaustionAlertCallback(CustomLogger):
         if safe_error is not None:
             target.error_type = safe_error
         state.updated_at = self._now()
-        self._touch_binding(request_token, state.updated_at)
 
     async def async_post_call_failure_deployment_hook(
         self,
@@ -529,16 +550,11 @@ class RouteExhaustionAlertCallback(CustomLogger):
     ) -> None:
         if not _is_chat_call_type(call_type):
             return
-        token = self._token_from_logging_obj(request_data.get("litellm_logging_obj"))
-        if token is None:
-            token = self._binding_token_for_data(request_data)
-        if token is None or token not in self._states:
+        token, state = self._token_for_active_state(request_data)
+        if token is None or state is None:
             return
         metadata = _extract_metadata(request_data)
         resolved_group = _safe_label(metadata.get("deployment_model_name"))
-        state = self._states.get(token)
-        if state is None:
-            return
         if resolved_group is not None and state.model_group is not None and state.model_group != resolved_group:
             return
         self._apply_previous_models(state, metadata)
@@ -557,7 +573,8 @@ class RouteExhaustionAlertCallback(CustomLogger):
         user_api_key_dict: object,
         response: object,
     ) -> object | None:
-        token = self._binding_token_for_data(data)
+        token, _ = self._token_for_active_state(data)
+        self._clear_request_token()
         if token is not None:
             self._drop_request(token)
         return None
@@ -602,10 +619,10 @@ class RouteExhaustionAlertCallback(CustomLogger):
         user_api_key_dict: object,
         traceback_str: str | None = None,
     ) -> object | None:
-        token = self._binding_token_for_data(request_data)
+        token, state = self._token_for_active_state(request_data)
+        self._clear_request_token()
         if token is None:
             return None
-        state = self._states.get(token)
         self._drop_request(token)
         self._prune(self._now(), keep=token)
         if state is None or not state.attempts:
@@ -615,6 +632,14 @@ class RouteExhaustionAlertCallback(CustomLogger):
         metadata = _extract_metadata(request_data)
         self._apply_previous_models(state, metadata)
         final_status, final_error_type = _exception_outcome(original_exception)
+        if not state.partial_output:
+            stream_types, stream_origin, stream_final_type = _stream_failure_types(original_exception)
+            if stream_origin:
+                final_status = None
+                final_error_type = stream_final_type
+            missing_attempts = [attempt for attempt in state.attempts if attempt.error_type is None]
+            for attempt, stream_type in zip(reversed(missing_attempts), reversed(stream_types)):
+                attempt.error_type = stream_type
         last_attempt = state.attempts[-1]
         if last_attempt.status_code is None and final_status is not None:
             last_attempt.status_code = final_status
@@ -655,11 +680,13 @@ class RouteExhaustionAlertCallback(CustomLogger):
         response: AsyncIterable[object],
         request_data: Mapping[str, object],
     ) -> AsyncGenerator[object, None]:
-        token = self._binding_token_for_data(request_data)
-        state = self._states.get(token) if token is not None else None
+        token, state = self._token_for_active_state(request_data)
         if token is None or state is None:
-            async for chunk in response:
-                yield chunk
+            try:
+                async for chunk in response:
+                    yield chunk
+            finally:
+                self._clear_request_token()
             return
         saw_output = False
         completed = False
@@ -677,8 +704,10 @@ class RouteExhaustionAlertCallback(CustomLogger):
                 state.updated_at = self._now()
             raise
         finally:
-            if completed and self._states.get(token) is state:
-                self._drop_request(token)
+            if completed:
+                if self._states.get(token) is state:
+                    self._drop_request(token)
+                self._clear_request_token()
             elif saw_output and self._states.get(token) is state:
                 state.partial_output = True
 

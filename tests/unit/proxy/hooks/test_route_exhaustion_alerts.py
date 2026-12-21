@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import json
+import weakref
 from collections.abc import AsyncIterator, Mapping
 from types import MappingProxyType, SimpleNamespace
 
@@ -249,7 +251,7 @@ async def test_total_failure_sends_single_safe_event_and_preserves_status() -> N
     assert duplicate is None
     assert len(transport.events) == 1
     assert callback._states == {}
-    assert callback._bindings == {}
+    assert callback._request_token.get() is None
 
 
 @pytest.mark.asyncio
@@ -386,52 +388,75 @@ async def test_states_use_server_binding_and_isolate_same_external_id() -> None:
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport)
     shared_id = "same-external-call-id"
-    base_a = await ProxyRequest(shared_id, "base").bind(callback)
-    base_b = await ProxyRequest(shared_id, "base").bind(callback)
-    smart_c = await ProxyRequest(shared_id, "smart").bind(callback)
+    barrier = asyncio.Barrier(3)
 
-    async def add_attempt(
-        request: ProxyRequest,
-        *,
-        group: str,
-        deployment_id: str,
-        order: int,
-        failure_status: int,
-    ) -> None:
-        kwargs = request.deployment_kwargs(
-            deployment_group=group,
-            deployment_id=deployment_id,
-            order=order,
-            metadata_order=99,
+    async def run_request(
+        model: str,
+        attempts: list[tuple[str, str, str, int, int]],
+        final_status: int,
+    ) -> tuple[ProxyRequest, object | None, object | None, int, tuple[str, ...]]:
+        request = await ProxyRequest(shared_id, model).bind(callback)
+        await barrier.wait()
+        for index in range(2):
+            if index < len(attempts):
+                group, deployment_id, deployment_group, order, failure_status = attempts[index]
+                kwargs = request.deployment_kwargs(
+                    deployment_group=group,
+                    deployment_id=deployment_id,
+                    order=order,
+                    public_group=deployment_group,
+                    metadata_order=99,
+                )
+                await callback.async_pre_call_deployment_hook(kwargs, None)
+                await callback.async_post_call_failure_deployment_hook(
+                    request.failure_deployment_data(kwargs),
+                    ProviderError("attempt failed", status_code=failure_status),
+                    None,
+                )
+            await barrier.wait()
+        active_count = len(callback._states)
+        active_tokens = tuple(callback._states)
+        await barrier.wait()
+        response = await request.fail(callback, ProviderError("final failed", status_code=final_status))
+        duplicate = await callback.async_post_call_failure_hook(
+            request.data, ProviderError("final failed", status_code=final_status), None
         )
-        await callback.async_pre_call_deployment_hook(kwargs, None)
-        await callback.async_post_call_failure_deployment_hook(
-            request.failure_deployment_data(kwargs),
-            ProviderError("attempt failed", status_code=failure_status),
-            None,
-        )
+        return request, response, duplicate, active_count, active_tokens
 
-    await add_attempt(base_a, group="base", deployment_id="dep-base-a1", order=1, failure_status=503)
-    await add_attempt(base_b, group="base", deployment_id="dep-base-b1", order=1, failure_status=429)
-    await add_attempt(smart_c, group="smart", deployment_id="dep-smart-c1", order=1, failure_status=503)
-    await add_attempt(base_a, group="base", deployment_id="dep-base-a2", order=2, failure_status=502)
-    await add_attempt(base_b, group="base", deployment_id="dep-base-b2", order=2, failure_status=503)
-
-    assert len(callback._states) == 3
-    assert shared_id not in callback._states
-    assert all(len(token) == 32 and token != shared_id for token in callback._states)
-
-    response_a = await base_a.fail(callback, ProviderError("a final", status_code=502))
-    response_b = await base_b.fail(callback, ProviderError("b final", status_code=503))
-    response_c = await smart_c.fail(callback, ProviderError("c final", status_code=503))
-    duplicate_a = await callback.async_post_call_failure_hook(
-        base_a.data, ProviderError("a final", status_code=502), None
+    results = await asyncio.gather(
+        run_request(
+            "base",
+            [
+                ("base", "dep-base-a1", "base", 1, 503),
+                ("base", "dep-base-a2", "base", 2, 502),
+            ],
+            502,
+        ),
+        run_request(
+            "base",
+            [
+                ("base", "dep-base-b1", "base", 1, 429),
+                ("base", "dep-base-b2", "base", 2, 503),
+            ],
+            503,
+        ),
+        run_request("smart", [("smart", "dep-smart-c1", "smart", 1, 503)], 503),
     )
+    base_a, base_b, smart_c = results
+    request_a, response_a, duplicate_a, active_count_a, active_tokens_a = base_a
+    _, response_b, duplicate_b, active_count_b, active_tokens_b = base_b
+    _, response_c, duplicate_c, active_count_c, active_tokens_c = smart_c
 
+    assert active_count_a == active_count_b == active_count_c == 3
+    for tokens in (active_tokens_a, active_tokens_b, active_tokens_c):
+        assert shared_id not in tokens
+        assert all(len(token) == 32 and token != shared_id for token in tokens)
     assert isinstance(response_a, HTTPException)
     assert isinstance(response_b, HTTPException)
     assert isinstance(response_c, HTTPException)
     assert duplicate_a is None
+    assert duplicate_b is None
+    assert duplicate_c is None
     assert len(transport.events) == 3
     by_group_and_attempts = {
         (
@@ -449,8 +474,151 @@ async def test_states_use_server_binding_and_isolate_same_external_id() -> None:
     assert response_a.detail["attempts"] == event_a["attempts"]
     assert response_b.detail["attempts"] == event_b["attempts"]
     assert response_c.detail["attempts"] == event_c["attempts"]
+    assert request_a.data.get("litellm_call_id") == shared_id
     assert callback._states == {}
-    assert callback._bindings == {}
+    assert callback._request_token.get() is None
+    assert not hasattr(callback, "_bindings")
+
+
+@pytest.mark.asyncio
+async def test_role_only_sse_error_then_http_failure_uses_exception_chain_outcome() -> None:
+    class EarlyStreamError(Exception):
+        pass
+
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-role-http", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+        call_stream=True,
+    )
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    second_kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order2",
+        order=2,
+        call_stream=True,
+    )
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(second_kwargs),
+        ProviderError("second failed", status_code=502),
+        None,
+    )
+    from litellm.exceptions import MidStreamFallbackError
+
+    first_error = MidStreamFallbackError(
+        message="early stream failed",
+        model="base",
+        llm_provider="openai",
+        original_exception=EarlyStreamError("early"),
+    )
+    final_error = ProviderError("second failed", status_code=502)
+    final_error.__context__ = first_error
+    response = await request.fail(callback, final_error)
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 502
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert event["attempts"] == [
+        {
+            "attempt": 1,
+            "deployment_id": "dep-base-order1",
+            "order": 1,
+            "status_code": None,
+            "error_type": "EarlyStreamError",
+        },
+        {
+            "attempt": 2,
+            "deployment_id": "dep-base-order2",
+            "order": 2,
+            "status_code": 502,
+            "error_type": "ProviderError",
+        },
+    ]
+    assert response.detail == {
+        "error": "All configured routes failed",
+        "model_group": "base",
+        "attempts": event["attempts"],
+        "error_type": "ProviderError",
+    }
+    _assert_safe(event)
+    _assert_safe(response.detail)
+
+
+@pytest.mark.asyncio
+async def test_role_only_sse_error_total_keeps_stream_types_and_unknown_status() -> None:
+    class FirstStreamError(Exception):
+        pass
+
+    class SecondStreamError(Exception):
+        pass
+
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-role-total", "base").bind(callback)
+    for order, deployment_id in ((1, "dep-base-order1"), (2, "dep-base-order2")):
+        kwargs = request.deployment_kwargs(
+            deployment_group="base",
+            deployment_id=deployment_id,
+            order=order,
+            call_stream=True,
+        )
+        await callback.async_pre_call_deployment_hook(kwargs, None)
+    from litellm.exceptions import MidStreamFallbackError
+
+    first_error = MidStreamFallbackError(
+        message="first early stream failed",
+        model="base",
+        llm_provider="openai",
+        original_exception=FirstStreamError("first"),
+    )
+    second_error = MidStreamFallbackError(
+        message="second early stream failed",
+        model="base",
+        llm_provider="openai",
+        original_exception=SecondStreamError("second"),
+    )
+    second_error.__context__ = first_error
+    final_tail = SecondStreamError("second")
+    second_error.original_exception = final_tail
+    # The failure hook sees the unwrapped final provider exception whose cause is the second wrapper.
+    final_tail.__cause__ = second_error
+    response = await request.fail(callback, final_tail)
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 500
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert "status_code" not in event
+    assert event["error_type"] == "SecondStreamError"
+    assert event["attempts"] == [
+        {
+            "attempt": 1,
+            "deployment_id": "dep-base-order1",
+            "order": 1,
+            "status_code": None,
+            "error_type": "FirstStreamError",
+        },
+        {
+            "attempt": 2,
+            "deployment_id": "dep-base-order2",
+            "order": 2,
+            "status_code": None,
+            "error_type": "SecondStreamError",
+        },
+    ]
+    assert response.detail == {
+        "error": "All configured routes failed",
+        "model_group": "base",
+        "attempts": event["attempts"],
+        "error_type": "SecondStreamError",
+    }
+    _assert_safe(event)
+    _assert_safe(response.detail)
 
 
 @pytest.mark.asyncio
@@ -677,7 +845,7 @@ async def test_fallback_success_and_request_success_cleanup_without_alert() -> N
     assert stale is None
     assert transport.events == []
     assert callback._states == {}
-    assert callback._bindings == {}
+    assert callback._request_token.get() is None
 
 
 @pytest.mark.asyncio
@@ -819,7 +987,7 @@ async def test_streaming_success_cleans_up_state_without_alert() -> None:
 
     assert len(chunks) == 2
     assert callback._states == {}
-    assert callback._bindings == {}
+    assert callback._request_token.get() is None
     assert transport.events == []
 
 
@@ -834,31 +1002,54 @@ async def test_preexisting_client_error_without_attempts_does_not_alert() -> Non
     assert response is None
     assert transport.events == []
     assert callback._states == {}
-    assert callback._bindings == {}
+    assert callback._request_token.get() is None
 
 
 @pytest.mark.asyncio
 async def test_ttl_cleanup_discards_stale_state_and_no_alert_after_expiry() -> None:
-    now = 100.0
+    now = [100.0]
 
     def clock() -> float:
-        return now
+        return now[0]
 
     transport = RecordingTransport()
     callback = RouteExhaustionAlertCallback(transport=transport, state_ttl_seconds=10.0, clock=clock)
-    stale_request = await ProxyRequest("req-stale", "base").bind(callback)
-    stale_kwargs = stale_request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
-    await callback.async_pre_call_deployment_hook(stale_kwargs, None)
-    now = 111.0
-    fresh_request = await ProxyRequest("req-fresh", "smart").bind(callback)
-    fresh_kwargs = fresh_request.deployment_kwargs(deployment_group="smart", deployment_id="dep-smart-order1", order=1)
-    await callback.async_pre_call_deployment_hook(fresh_kwargs, None)
-    assert len(callback._states) == 1
-    assert stale_request.data not in [binding.data for binding in callback._bindings.values()]
+    stale_ready = asyncio.Event()
+    release_stale = asyncio.Event()
 
-    response = await stale_request.fail(callback, ProviderError("stale failure", status_code=502))
+    async def stale_lifecycle() -> tuple[ProxyRequest, object | None]:
+        stale_request = await ProxyRequest("req-stale", "base").bind(callback)
+        stale_kwargs = stale_request.deployment_kwargs(
+            deployment_group="base", deployment_id="dep-base-order1", order=1
+        )
+        await callback.async_pre_call_deployment_hook(stale_kwargs, None)
+        stale_ready.set()
+        await release_stale.wait()
+        response = await stale_request.fail(callback, ProviderError("stale failure", status_code=502))
+        return stale_request, response
+
+    async def fresh_lifecycle() -> ProxyRequest:
+        await stale_ready.wait()
+        now[0] = 111.0
+        fresh_request = await ProxyRequest("req-fresh", "smart").bind(callback)
+        fresh_kwargs = fresh_request.deployment_kwargs(
+            deployment_group="smart", deployment_id="dep-smart-order1", order=1
+        )
+        await callback.async_pre_call_deployment_hook(fresh_kwargs, None)
+        release_stale.set()
+        return fresh_request
+
+    stale_task = asyncio.create_task(stale_lifecycle())
+    fresh_task = asyncio.create_task(fresh_lifecycle())
+    stale_request, response = await stale_task
+    fresh_request = await fresh_task
+
     assert response is None
+    assert len(callback._states) == 1
+    assert not hasattr(callback, "_bindings")
     assert transport.events == []
+    assert stale_request.data.get("litellm_call_id") == "req-stale"
+    assert fresh_request.data.get("litellm_call_id") == "req-fresh"
 
 
 @pytest.mark.asyncio
@@ -896,8 +1087,134 @@ async def test_non_chat_call_type_is_ignored() -> None:
     }
     await callback.async_pre_call_deployment_hook(kwargs, "embedding")
     assert callback._states == {}
-    assert callback._bindings == {}
+    assert callback._request_token.get() is None
     assert transport.events == []
+
+
+@pytest.mark.asyncio
+async def test_replaced_request_dict_without_logging_obj_keeps_safe_target_failure() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-replaced", "base").bind(callback)
+    replacement: dict[str, object] = {
+        "litellm_call_id": request.client_call_id,
+        "model": "base",
+        "metadata": dict(request.data.get("metadata", {})),
+        "litellm_logging_obj": request.logging_obj,
+        "request_sentinel": "REPLACED_REQUEST_SENTINEL",
+    }
+    kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+    )
+    kwargs["litellm_logging_obj"] = replacement["litellm_logging_obj"]
+    kwargs["metadata"]["deployment_model_name"] = "base"
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        MappingProxyType(kwargs),
+        ProviderError("ORDER1_FAILED", status_code=503),
+        None,
+    )
+    replacement.pop("litellm_logging_obj", None)
+    response = await callback.async_post_call_failure_hook(
+        replacement,
+        ProviderError("final failure", status_code=503),
+        None,
+    )
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 503
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert event["attempts"] == [
+        {
+            "attempt": 1,
+            "deployment_id": "dep-base-order1",
+            "order": 1,
+            "status_code": 503,
+            "error_type": "ProviderError",
+        }
+    ]
+    assert response.detail == {
+        "error": "All configured routes failed",
+        "model_group": "base",
+        "attempts": event["attempts"],
+        "error_type": "ProviderError",
+    }
+    _assert_safe(event)
+    _assert_safe(response.detail)
+    assert callback._states == {}
+    assert callback._request_token.get() is None
+    assert not hasattr(callback, "_bindings")
+
+
+@pytest.mark.asyncio
+async def test_multiple_foreign_group_sse_success_leaves_no_state_or_token() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    groups = ("legacy", "legacy", "smm", "smm")
+    for index, group in enumerate(groups):
+        request = await ProxyRequest(f"req-foreign-sse-{index}", group).bind(callback)
+        kwargs = request.deployment_kwargs(
+            deployment_group=group,
+            deployment_id=f"dep-{group}-order1",
+            order=1,
+            call_stream=True,
+        )
+        await callback.async_pre_call_deployment_hook(kwargs, None)
+        assert callback._states == {}
+
+        async def upstream(expected_group: str = group, expected_index: int = index) -> AsyncIterator[object]:
+            yield {"choices": [{"delta": {"content": f"FOREIGN_{expected_group}_{expected_index}"}}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+
+        chunks = [
+            chunk async for chunk in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data)
+        ]
+        assert len(chunks) == 2
+        assert callback._states == {}
+        assert callback._request_token.get() is None
+    assert transport.events == []
+    assert not hasattr(callback, "_bindings")
+
+
+@pytest.mark.asyncio
+async def test_callback_does_not_retain_request_payload_or_metadata() -> None:
+    class PayloadSentinel:
+        pass
+
+    sentinel = PayloadSentinel()
+    sentinel_ref = weakref.ref(sentinel)
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-retain", "base").bind(callback)
+    request.data["request_sentinel"] = sentinel
+    metadata = request.data["metadata"]
+    assert isinstance(metadata, dict)
+    metadata["request_sentinel"] = sentinel
+    kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order1",
+        order=1,
+    )
+    kwargs_metadata = kwargs["metadata"]
+    assert isinstance(kwargs_metadata, dict)
+    kwargs_metadata["request_sentinel"] = sentinel
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    response = await request.fail(callback, ProviderError("final failure", status_code=502))
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 502
+    assert len(transport.events) == 1
+    _assert_safe(transport.events[0])
+    _assert_safe(response.detail)
+    assert callback._states == {}
+    assert callback._request_token.get() is None
+
+    del kwargs, metadata, kwargs_metadata, request, response, sentinel
+    gc.collect()
+    assert sentinel_ref() is None
 
 
 def test_format_telegram_message_is_safe_and_contains_attempts() -> None:
