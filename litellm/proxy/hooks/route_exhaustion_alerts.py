@@ -1,9 +1,13 @@
+import asyncio
+import json
+import math
 import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
@@ -81,93 +85,113 @@ def _exception_outcome(exception: BaseException) -> tuple[int | None, str | None
 
 
 _SUBSCRIPTION_EXHAUSTED_EVENT = "litellm_subscription_exhausted"
-_ANTHROPIC_UNIFIED_HEADER_PREFIX = "anthropic-ratelimit-unified-"
-_PROVIDER_HEADER_PREFIX = "llm_provider-"
-_SUBSCRIPTION_HEADER_VALUES = frozenset({"allowed", "allowed_warning", "rejected"})
-_WINDOW_RESET_RE = re.compile(r"^(?:\d{1,12}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2}))$")
-_MAX_EXHAUSTED_WINDOWS_PER_DEPLOYMENT = 8
+_SUBSCRIPTION_ACCESS_LOST_EVENT = "litellm_subscription_access_lost"
+_GO_PROVIDER = "opencode_go"
+_GO_WINDOW_NAMES = ("rolling", "weekly", "monthly")
+_GO_TZ_SUFFIX_RE = re.compile(r"(?:[zZ]|[+-]\d{2}:\d{2})$")
+_MAX_GO_DEDUPE_KEYS = 512
+_GO_USAGE_BODY_LIMIT = 1_000_000
+
+GoUsageReader = Callable[[str], Awaitable[object]]
 
 
-def _exception_headers(exception: BaseException) -> dict[str, str]:
-    """Collect provider response headers from the exception chain without reading error messages."""
-    headers: dict[str, str] = {}
-    queue: list[BaseException] = [exception]
-    seen: set[int] = set()
-    while queue and len(seen) < 16:
-        current = queue.pop(0)
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        for attribute in ("original_exception", "__cause__", "__context__"):
-            nested = getattr(current, attribute, None)
-            if isinstance(nested, BaseException):
-                queue.append(nested)
-        sources = (
-            getattr(getattr(current, "response", None), "headers", None),
-            getattr(current, "headers", None),
-        )
-        for source in sources:
-            items = getattr(source, "items", None)
-            if not callable(items):
-                continue
-            try:
-                raw_items = list(items())
-            except Exception:
-                continue
-            for key, value in raw_items:
-                if not isinstance(key, str) or not isinstance(value, str):
-                    continue
-                name = key.strip().lower().removeprefix(_PROVIDER_HEADER_PREFIX)
-                if not name.startswith(_ANTHROPIC_UNIFIED_HEADER_PREFIX):
-                    continue
-                if len(value) > 256:
-                    continue
-                headers.setdefault(name, value.strip())
-    return headers
-
-
-def _subscription_exhaustion_signal(exception: BaseException) -> tuple[dict[str, object], str] | None:
-    """Return safe fields and window key only for confirmed structured subscription exhaustion.
-
-    Confirmed means the provider's unified subscription rate-limit headers explicitly report
-    ``status: rejected`` or ``overage-in-use: true``. Ordinary 429/403/network failures carry
-    none of these headers and are not classified as subscription exhaustion. Providers without
-    a structured exhaustion signal are not inferred from status codes or error text.
-    """
-    headers = _exception_headers(exception)
-    status_raw = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}status")
-    status = status_raw.strip().lower() if isinstance(status_raw, str) else None
-    if status not in _SUBSCRIPTION_HEADER_VALUES:
-        status = None
-    overage_status_raw = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}overage-status")
-    overage_status = overage_status_raw.strip().lower() if isinstance(overage_status_raw, str) else None
-    if overage_status not in _SUBSCRIPTION_HEADER_VALUES:
-        overage_status = None
-    overage_in_use = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}overage-in-use")
-    overage_active = isinstance(overage_in_use, str) and overage_in_use.strip().lower() == "true"
-    if status != "rejected" and not overage_active:
+def _go_percent(value: object) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    reset_raw = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}reset") or headers.get(
-        f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}overage-reset"
-    )
-    window_key = "<unknown>"
-    safe_reset: str | None = None
-    if isinstance(reset_raw, str):
-        candidate = reset_raw.strip()
-        if candidate and len(candidate) <= 128 and all(ord(ch) >= 32 for ch in candidate):
-            window_key = candidate
-            if _WINDOW_RESET_RE.match(candidate):
-                safe_reset = candidate
-    fields: dict[str, object] = {}
-    if status is not None:
-        fields["subscription_status"] = status
-    if overage_status is not None:
-        fields["overage_status"] = overage_status
-    if overage_active:
-        fields["overage_in_use"] = True
-    if safe_reset is not None:
-        fields["window_reset"] = safe_reset
-    return fields, window_key
+    try:
+        finite = math.isfinite(float(value))
+    except OverflowError:
+        return None
+    if not finite or value < 0 or value > 100:
+        return None
+    return value
+
+
+def _parse_go_reset_at(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or _GO_TZ_SUFFIX_RE.search(text) is None:
+        return None
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    utc = parsed.astimezone(timezone.utc)
+    return f"{utc.strftime('%Y-%m-%dT%H:%M:%S')}.{utc.microsecond // 1000:03d}Z"
+
+
+def _parse_go_usage_windows(body: object) -> list[dict[str, object]]:
+    """Parse the official OpenCode Go usage payload into confirmed exhausted windows only."""
+    if not isinstance(body, str) or len(body) > _GO_USAGE_BODY_LIMIT:
+        return []
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    windows: list[dict[str, object]] = []
+    for name in _GO_WINDOW_NAMES:
+        raw = usage.get(name)
+        if not isinstance(raw, dict):
+            continue
+        status = _safe_label(raw.get("status"))
+        percent = _go_percent(raw.get("percent"))
+        reset_at = _parse_go_reset_at(raw.get("resetsAt"))
+        if status is None or percent is None or reset_at is None:
+            continue
+        if status != "ok" or percent >= 100:
+            windows.append(
+                {
+                    "name": name,
+                    "status": status,
+                    "percent": percent,
+                    "reset_at": reset_at,
+                }
+            )
+    return windows
+
+
+def _is_go_entitlement_body(body: object) -> bool:
+    if not isinstance(body, str) or len(body) > _GO_USAGE_BODY_LIMIT:
+        return False
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False
+    for field_name in ("type", "code", "name"):
+        value = error.get(field_name)
+        if isinstance(value, str) and value.strip():
+            return value.strip() == "EntitlementError"
+    return False
+
+
+def _go_reader_result(result: object) -> tuple[int | None, str | None]:
+    if result is None:
+        return None, None
+    if isinstance(result, Mapping):
+        status = result.get("status")
+        body = result.get("body", result.get("text"))
+    elif isinstance(result, (list, tuple)) and len(result) == 2:
+        status, body = result
+    else:
+        status = getattr(result, "status", None)
+        body = getattr(result, "body", getattr(result, "text", None))
+    if isinstance(status, bool) or not isinstance(status, int):
+        return None, None
+    return status, body if isinstance(body, str) else None
 
 
 def _stream_failure_types(exception: BaseException) -> tuple[list[str], bool, str | None]:
@@ -287,28 +311,44 @@ def _chunk_has_output(chunk: object) -> bool:
 
 def format_telegram_message(event: Mapping[str, object]) -> str:
     model_group = _safe_label(event.get("model_group")) or "unknown"
-    if event.get("event") == _SUBSCRIPTION_EXHAUSTED_EVENT:
-        lines = [f"LiteLLM subscription exhausted: {model_group}"]
+    event_name = event.get("event")
+    if event_name in (_SUBSCRIPTION_EXHAUSTED_EVENT, _SUBSCRIPTION_ACCESS_LOST_EVENT):
+        if event_name == _SUBSCRIPTION_ACCESS_LOST_EVENT:
+            lines = [f"LiteLLM subscription access lost: {model_group}"]
+        else:
+            lines = [f"LiteLLM subscription exhausted: {model_group}"]
+        subscription = _safe_label(event.get("subscription"))
+        if subscription is not None:
+            lines.append(f"subscription: {subscription}")
         deployment_id = _safe_label(event.get("deployment_id"))
         if deployment_id is not None:
             lines.append(f"deployment: {deployment_id}")
-        status_code = _coerce_status_code(event.get("status_code"))
-        if status_code is not None:
-            lines.append(f"status: {status_code}")
-        error_type = _safe_error_type(event.get("error_type"))
-        if error_type is not None:
-            lines.append(f"error: {error_type}")
-        subscription_status = event.get("subscription_status")
-        if isinstance(subscription_status, str) and subscription_status in _SUBSCRIPTION_HEADER_VALUES:
-            lines.append(f"subscription status: {subscription_status}")
-        overage_status = event.get("overage_status")
-        if isinstance(overage_status, str) and overage_status in _SUBSCRIPTION_HEADER_VALUES:
-            lines.append(f"overage status: {overage_status}")
-        if event.get("overage_in_use") is True:
-            lines.append("overage in use: true")
-        window_reset = event.get("window_reset")
-        if isinstance(window_reset, str) and _WINDOW_RESET_RE.match(window_reset):
-            lines.append(f"window reset: {window_reset}")
+        if event_name == _SUBSCRIPTION_ACCESS_LOST_EVENT:
+            usage_status = _coerce_status_code(event.get("usage_status"))
+            if usage_status is not None:
+                lines.append(f"usage status: {usage_status}")
+            reason = _safe_label(event.get("reason"))
+            if reason is not None:
+                lines.append(f"reason: {reason}")
+        else:
+            windows = event.get("windows")
+            if isinstance(windows, (list, tuple)):
+                for window in windows:
+                    window_mapping = _as_mapping(window)
+                    if window_mapping is None:
+                        continue
+                    name = window_mapping.get("name")
+                    if not isinstance(name, str) or name not in _GO_WINDOW_NAMES:
+                        continue
+                    status = _safe_label(window_mapping.get("status")) or "unknown"
+                    percent = _go_percent(window_mapping.get("percent"))
+                    parts = [f"window {name}: status={status}"]
+                    if percent is not None:
+                        parts.append(f"percent={percent:g}")
+                    reset_at = _parse_go_reset_at(window_mapping.get("reset_at"))
+                    if reset_at is not None:
+                        parts.append(f"reset={reset_at}")
+                    lines.append(" ".join(parts))
         text = "\n".join(lines)
         if len(text) > 3500:
             text = text[:3497] + "..."
@@ -439,14 +479,22 @@ class RouteExhaustionAlertCallback(CustomLogger):
         target_groups: Iterable[str] = ("base", "smart"),
         state_ttl_seconds: float = 1800.0,
         clock: Callable[[], float] = time.monotonic,
+        go_usage_reader: GoUsageReader | None = None,
+        go_subscription_by_deployment: Mapping[str, str] | None = None,
     ):
         super().__init__()
         self._transport = transport or DisabledTransport()
         self._target_groups = frozenset(str(group).strip() for group in target_groups if str(group).strip())
         self._state_ttl_seconds = state_ttl_seconds
         self._clock = clock
+        self._go_usage_reader = go_usage_reader
+        self._go_subscription_by_deployment = {
+            str(deployment_id): str(subscription)
+            for deployment_id, subscription in (go_subscription_by_deployment or {}).items()
+        }
+        self._go_dedupe_keys: dict[tuple[str, ...], None] = {}
+        self._background_tasks: set[asyncio.Task[None]] = set()
         self._states: dict[str, _RequestState] = {}
-        self._exhausted_windows: dict[str, dict[str, None]] = {}
         self._request_token: ContextVar[str | None] = ContextVar(
             f"route_exhaustion_request_token_{id(self)}", default=None
         )
@@ -665,31 +713,108 @@ class RouteExhaustionAlertCallback(CustomLogger):
                     return attempt
         return state.attempts[-1] if state.attempts else None
 
-    def _subscription_window_is_new(self, deployment_id: str, window_key: str) -> bool:
-        windows = self._exhausted_windows.setdefault(deployment_id, {})
-        if window_key in windows:
-            return False
-        windows[window_key] = None
-        while len(windows) > _MAX_EXHAUSTED_WINDOWS_PER_DEPLOYMENT:
-            windows.pop(next(iter(windows)))
-        return True
-
     @staticmethod
-    def _subscription_oauth_stamp(request_data: Mapping[str, object]) -> object:
-        for key in ("metadata", "litellm_metadata"):
-            metadata = _as_mapping(request_data.get(key))
-            if metadata is not None and "used_client_oauth_token" in metadata:
-                return metadata.get("used_client_oauth_token")
+    def _is_go_deployment(request_data: Mapping[str, object], metadata: Mapping[str, object]) -> bool:
+        for source in (request_data, metadata):
+            provider = source.get("custom_llm_provider")
+            if isinstance(provider, str) and provider.strip() == _GO_PROVIDER:
+                return True
+        for value in (
+            request_data.get("model"),
+            metadata.get("deployment"),
+            metadata.get("deployment_model_name"),
+        ):
+            if isinstance(value, str) and value.strip().startswith(f"{_GO_PROVIDER}/"):
+                return True
+        return False
+
+    def _go_subscription_for_deployment(
+        self,
+        deployment_id: str,
+        request_data: Mapping[str, object],
+        metadata: Mapping[str, object],
+    ) -> str | None:
+        if deployment_id in self._go_subscription_by_deployment:
+            return _safe_label(self._go_subscription_by_deployment[deployment_id])
+        if self._is_go_deployment(request_data, metadata):
+            return _safe_label(deployment_id)
         return None
 
-    async def _maybe_send_subscription_exhausted(
+    def _claim_go_dedupe_keys(self, keys: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
+        fresh: list[tuple[str, ...]] = []
+        for key in keys:
+            if key in self._go_dedupe_keys:
+                continue
+            self._go_dedupe_keys[key] = None
+            fresh.append(key)
+        while len(self._go_dedupe_keys) > _MAX_GO_DEDUPE_KEYS:
+            self._go_dedupe_keys.pop(next(iter(self._go_dedupe_keys)))
+        return fresh
+
+    async def _send_subscription_event(self, event: Mapping[str, object]) -> None:
+        try:
+            await self._transport.send(event)
+        except Exception as exc:
+            verbose_proxy_logger.warning(
+                "subscription alert transport failed: %s",
+                type(exc).__name__,
+            )
+
+    async def _confirm_go_subscription(
         self,
+        reader: GoUsageReader,
+        subscription: str,
+        context: Mapping[str, object],
+    ) -> None:
+        try:
+            result = await reader(subscription)
+        except Exception as exc:
+            verbose_proxy_logger.warning("go usage reader failed: %s", type(exc).__name__)
+            return
+        status, body = _go_reader_result(result)
+        if status == 200:
+            windows = _parse_go_usage_windows(body)
+            if not windows:
+                return
+            keys = [("window", subscription, str(window["name"]), str(window["reset_at"])) for window in windows]
+            fresh_keys = set(self._claim_go_dedupe_keys(keys))
+            fresh_windows = [
+                window
+                for window in windows
+                if ("window", subscription, str(window["name"]), str(window["reset_at"])) in fresh_keys
+            ]
+            if not fresh_windows:
+                return
+            event: dict[str, object] = {
+                **context,
+                "event": _SUBSCRIPTION_EXHAUSTED_EVENT,
+                "provider": _GO_PROVIDER,
+                "windows": fresh_windows,
+            }
+            await self._send_subscription_event(event)
+            return
+        if status == 403 and _is_go_entitlement_body(body):
+            if not self._claim_go_dedupe_keys([("entitlement", subscription)]):
+                return
+            event = {
+                **context,
+                "event": _SUBSCRIPTION_ACCESS_LOST_EVENT,
+                "provider": _GO_PROVIDER,
+                "usage_status": 403,
+                "reason": "EntitlementError",
+            }
+            await self._send_subscription_event(event)
+
+    def _schedule_go_usage_check(
+        self,
+        request_data: Mapping[str, object],
+        metadata: Mapping[str, object],
         state: _RequestState,
-        *,
         deployment_id: object,
         exception: BaseException,
     ) -> None:
-        if state.model_group is None or not self._is_target_group(state.model_group):
+        reader = self._go_usage_reader
+        if reader is None or state.model_group is None or not self._is_target_group(state.model_group):
             return
         model_group = _safe_label(state.model_group)
         if model_group is None:
@@ -698,11 +823,8 @@ class RouteExhaustionAlertCallback(CustomLogger):
         safe_deployment = _safe_label(deployment_id) or (attempt.deployment_id if attempt is not None else None)
         if safe_deployment is None:
             return
-        signal = _subscription_exhaustion_signal(exception)
-        if signal is None:
-            return
-        extra_fields, window_key = signal
-        if not self._subscription_window_is_new(safe_deployment, window_key):
+        subscription = self._go_subscription_for_deployment(safe_deployment, request_data, metadata)
+        if subscription is None:
             return
         attempt_index = (
             next(
@@ -713,28 +835,26 @@ class RouteExhaustionAlertCallback(CustomLogger):
             else len(state.attempts)
         )
         order = attempt.order if attempt is not None and attempt.order is not None else attempt_index
-        event: dict[str, object] = {
-            "event": _SUBSCRIPTION_EXHAUSTED_EVENT,
+        context: dict[str, object] = {
             "model_group": model_group,
+            "subscription": subscription,
+            "deployment_id": safe_deployment,
             "attempt": attempt_index,
             "order": order,
-            "deployment_id": safe_deployment,
         }
         if state.requested_model is not None and state.requested_model != model_group:
-            event["requested_model"] = state.requested_model
-        status_code, error_type = _exception_outcome(exception)
-        if status_code is not None:
-            event["status_code"] = status_code
-        if error_type is not None:
-            event["error_type"] = error_type
-        event.update(extra_fields)
+            context["requested_model"] = state.requested_model
         try:
-            await self._transport.send(event)
-        except Exception as exc:
-            verbose_proxy_logger.warning(
-                "subscription exhaustion alert transport failed: %s",
-                type(exc).__name__,
-            )
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._confirm_go_subscription(reader, subscription, context))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def wait_for_background_tasks(self) -> None:
+        while self._background_tasks:
+            await asyncio.gather(*tuple(self._background_tasks), return_exceptions=True)
 
     async def async_post_call_failure_deployment_hook(
         self,
@@ -761,12 +881,13 @@ class RouteExhaustionAlertCallback(CustomLogger):
             status_code=status_code,
             error_type=error_type,
         )
-        if self._subscription_oauth_stamp(request_data) is not False:
-            await self._maybe_send_subscription_exhausted(
-                state,
-                deployment_id=deployment_id,
-                exception=exception,
-            )
+        self._schedule_go_usage_check(
+            request_data,
+            metadata,
+            state,
+            deployment_id,
+            exception,
+        )
 
     async def async_post_call_success_hook(
         self,

@@ -5,11 +5,9 @@ import weakref
 from collections.abc import AsyncIterator, Mapping
 from types import MappingProxyType, SimpleNamespace
 
-import httpx
 import pytest
 from fastapi import HTTPException
 
-from litellm.exceptions import RateLimitError
 from litellm.proxy.hooks.route_exhaustion_alerts import (
     AlertTransport,
     JsonWebhookTransport,
@@ -57,16 +55,21 @@ class ProviderError(Exception):
         self.status_code = status_code
 
 
-class SubscriptionLimitError(Exception):
-    def __init__(
-        self,
-        headers: Mapping[str, str],
-        status_code: int = 429,
-        message: str = f"limit exceeded prompt_echo={PROMPT_SENTINEL} {SECRET_SENTINEL}",
-    ):
-        super().__init__(message)
-        self.status_code = status_code
-        self.response = SimpleNamespace(headers=dict(headers))
+class MockGoUsageReader:
+    def __init__(self, responses: Mapping[str, object]):
+        self.responses = dict(responses)
+        self.calls: list[str] = []
+
+    async def __call__(self, subscription: str) -> object:
+        self.calls.append(subscription)
+        value = self.responses.get(subscription)
+        if isinstance(value, list):
+            value = value.pop(0)
+        if callable(value):
+            value = value()
+        if isinstance(value, BaseException):
+            raise value
+        return value
 
 
 class ProxyRequest:
@@ -94,16 +97,20 @@ class ProxyRequest:
         call_stream: bool = False,
         previous_models: list[object] | None = None,
         metadata_order: int | None = None,
+        deployment_model: str = "openai/mock-shared",
+        custom_llm_provider: str | None = None,
     ) -> dict[str, object]:
         public = public_group if public_group is not None else deployment_group
         metadata: dict[str, object] = {
             "deployment_model_name": deployment_group,
             "model_group": public,
             "original_model_group": public,
-            "deployment": "openai/mock-shared",
+            "deployment": deployment_model,
             "api_base": URL_SENTINEL,
             "model_info": {"id": deployment_id},
         }
+        if custom_llm_provider is not None:
+            metadata["custom_llm_provider"] = custom_llm_provider
         if previous_models is not None:
             metadata["previous_models"] = previous_models
         if metadata_order is not None:
@@ -111,7 +118,7 @@ class ProxyRequest:
         return {
             "litellm_call_id": self.client_call_id,
             "litellm_logging_obj": self.logging_obj,
-            "model": "openai/mock-shared",
+            "model": deployment_model,
             "order": order,
             "api_key": API_KEY_SENTINEL,
             "api_base": URL_SENTINEL,
@@ -119,6 +126,7 @@ class ProxyRequest:
             "messages": [{"role": "user", "content": f"{PROMPT_SENTINEL} {SECRET_SENTINEL}"}],
             "model_info": {"id": deployment_id},
             "metadata": metadata,
+            "custom_llm_provider": custom_llm_provider,
         }
 
     def failure_deployment_data(self, kwargs: dict[str, object]) -> Mapping[str, object]:
@@ -1231,273 +1239,425 @@ async def test_callback_does_not_retain_request_payload_or_metadata() -> None:
     assert sentinel_ref() is None
 
 
+def _go_usage_body(
+    rolling: tuple[str, float | int, str] = ("ok", 0, "2026-12-22T20:00:00Z"),
+    weekly: tuple[str, float | int, str] = ("ok", 0, "2026-12-23T00:00:00Z"),
+    monthly: tuple[str, float | int, str] = ("ok", 0, "2027-01-01T00:00:00Z"),
+    *,
+    extra: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    body: dict[str, object] = {
+        "usage": {
+            "rolling": {"status": rolling[0], "percent": rolling[1], "resetsAt": rolling[2]},
+            "weekly": {"status": weekly[0], "percent": weekly[1], "resetsAt": weekly[2]},
+            "monthly": {"status": monthly[0], "percent": monthly[1], "resetsAt": monthly[2]},
+        }
+    }
+    if extra is not None:
+        body.update(extra)
+    return body
+
+
+def _reader_result(status: int, body: object) -> dict[str, object]:
+    return {"status": status, "body": body if isinstance(body, str) else json.dumps(body)}
+
+
+async def _run_go_failure(
+    callback: RouteExhaustionAlertCallback,
+    *,
+    client_call_id: str,
+    deployment_id: str,
+    model_group: str = "base",
+    status_code: int = 429,
+    deployment_model: str = "opencode_go/glm-5.3",
+    custom_llm_provider: str = "opencode_go",
+    message: str = f"go failure {UPSTREAM_ECHO}",
+) -> tuple[ProxyRequest, dict[str, object]]:
+    request = await ProxyRequest(client_call_id, model_group).bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group=model_group,
+        deployment_id=deployment_id,
+        order=1,
+        deployment_model=deployment_model,
+        custom_llm_provider=custom_llm_provider,
+    )
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(kwargs),
+        ProviderError(message, status_code=status_code),
+        None,
+    )
+    await callback.async_post_call_success_hook(request.data, None, object())
+    return request, kwargs
+
+
 @pytest.mark.asyncio
-async def test_confirmed_subscription_exhaustion_signals_even_on_successful_fallback() -> None:
+async def test_go_limit_confirmation_survives_successful_reserve_and_is_off_critical_path() -> None:
     transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-    request = await ProxyRequest("req-subscription-fallback", "base").bind(callback)
+    release_reader = asyncio.Event()
+
+    class GatedReader:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def __call__(self, subscription: str) -> object:
+            self.calls.append(subscription)
+            await release_reader.wait()
+            return _reader_result(
+                200,
+                _go_usage_body(
+                    weekly=("rate-limited", 100, "2026-12-23T00:00:00+00:00"),
+                    extra={"secret": SECRET_SENTINEL, "prompt": PROMPT_SENTINEL},
+                ),
+            )
+
+    reader = GatedReader()
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-go-1": "cred_go_a"},
+    )
+    request = await ProxyRequest("req-go-fallback", "base").bind(callback)
     first_kwargs = request.deployment_kwargs(
-        deployment_group="base", deployment_id="dep-base-order1", order=1, call_stream=True
+        deployment_group="base",
+        deployment_id="dep-go-1",
+        order=1,
+        deployment_model="opencode_go/glm-5.3",
+        custom_llm_provider="opencode_go",
     )
     await callback.async_pre_call_deployment_hook(first_kwargs, None)
     await callback.async_post_call_failure_deployment_hook(
         request.failure_deployment_data(first_kwargs),
-        SubscriptionLimitError(
-            {
-                "anthropic-ratelimit-unified-status": "rejected",
-                "anthropic-ratelimit-unified-overage-status": "rejected",
-                "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
-                "anthropic-ratelimit-unified-note": f"SECRET {SECRET_SENTINEL}",
-            }
-        ),
+        ProviderError(f"go failed {UPSTREAM_ECHO}", status_code=429),
         None,
     )
+    await asyncio.sleep(0)
+    assert reader.calls == ["cred_go_a"]
+    assert transport.events == []
+
     second_kwargs = request.deployment_kwargs(
-        deployment_group="base", deployment_id="dep-base-order2", order=2, call_stream=True
+        deployment_group="base",
+        deployment_id="dep-base-order2",
+        order=2,
+        deployment_model="openai/mock-shared",
     )
     await callback.async_pre_call_deployment_hook(second_kwargs, None)
     await callback.async_post_call_success_hook(request.data, None, object())
+    assert callback._states == {}
+    assert callback._request_token.get() is None
+    assert transport.events == []
 
+    release_reader.set()
+    await callback.wait_for_background_tasks()
     assert transport.events == [
         {
-            "event": "litellm_subscription_exhausted",
             "model_group": "base",
+            "subscription": "cred_go_a",
+            "deployment_id": "dep-go-1",
             "attempt": 1,
             "order": 1,
-            "deployment_id": "dep-base-order1",
-            "status_code": 429,
-            "error_type": "SubscriptionLimitError",
-            "subscription_status": "rejected",
-            "overage_status": "rejected",
-            "window_reset": "2026-12-22T20:00:00Z",
+            "event": "litellm_subscription_exhausted",
+            "provider": "opencode_go",
+            "windows": [
+                {
+                    "name": "weekly",
+                    "status": "rate-limited",
+                    "percent": 100,
+                    "reset_at": "2026-12-23T00:00:00.000Z",
+                }
+            ],
         }
     ]
-    _assert_safe(transport.events[0])
-    text = format_telegram_message(transport.events[0])
+    event = transport.events[0]
+    _assert_safe(event)
+    text = format_telegram_message(event)
     assert "LiteLLM subscription exhausted: base" in text
-    assert "deployment: dep-base-order1" in text
-    assert "subscription status: rejected" in text
-    assert "window reset: 2026-12-22T20:00:00Z" in text
+    assert "subscription: cred_go_a" in text
+    assert "window weekly: status=rate-limited percent=100 reset=2026-12-23T00:00:00.000Z" in text
     _assert_safe(text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_status", "reader_result"),
+    [
+        (429, _reader_result(429, _go_usage_body(monthly=("rate-limited", 100, "2027-01-01T00:00:00Z")))),
+        (403, _reader_result(403, {"error": {"type": "OtherError"}})),
+        (403, _reader_result(200, _go_usage_body())),
+        (403, _reader_result(401, {"error": {"type": "EntitlementError"}})),
+        (429, _reader_result(200, _go_usage_body())),
+        (429, _reader_result(200, "not-json")),
+        (429, {"status": 0, "body": ""}),
+        (429, None),
+    ],
+)
+async def test_ordinary_go_failure_429_or_403_without_confirmed_usage_is_not_limit(
+    failure_status: int, reader_result: object
+) -> None:
+    transport = RecordingTransport()
+    reader = MockGoUsageReader({"dep-go-1": reader_result})
+    callback = RouteExhaustionAlertCallback(transport=transport, go_usage_reader=reader)
+    await _run_go_failure(
+        callback,
+        client_call_id="req-go-unconfirmed",
+        deployment_id="dep-go-1",
+        status_code=failure_status,
+    )
+    await callback.wait_for_background_tasks()
+
+    assert reader.calls == ["dep-go-1"]
+    assert transport.events == []
+    assert callback._states == {}
+
+
+@pytest.mark.asyncio
+async def test_go_usage_200_confirms_rolling_weekly_monthly_exhausted_windows() -> None:
+    transport = RecordingTransport()
+    reader = MockGoUsageReader(
+        {
+            "cred_go_a": _reader_result(
+                200,
+                _go_usage_body(
+                    rolling=("rate-limited", 0, "2026-12-22T20:00:00Z"),
+                    weekly=("ok", 100, "2026-12-23T00:00:00+00:00"),
+                    monthly=("rate-limited", 100, "2027-01-01T00:00:00Z"),
+                ),
+            )
+        }
+    )
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-go-1": "cred_go_a"},
+    )
+    await _run_go_failure(callback, client_call_id="req-go-windows", deployment_id="dep-go-1")
+    await callback.wait_for_background_tasks()
+
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert [window["name"] for window in event["windows"]] == ["rolling", "weekly", "monthly"]
+    assert [window["status"] for window in event["windows"]] == [
+        "rate-limited",
+        "ok",
+        "rate-limited",
+    ]
+    assert [window["reset_at"] for window in event["windows"]] == [
+        "2026-12-22T20:00:00.000Z",
+        "2026-12-23T00:00:00.000Z",
+        "2027-01-01T00:00:00.000Z",
+    ]
+    _assert_safe(event)
+
+
+@pytest.mark.asyncio
+async def test_go_subscription_dedupe_uses_subscription_window_and_resets_at() -> None:
+    transport = RecordingTransport()
+    weekly_r1 = _reader_result(200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z")))
+    weekly_r2 = _reader_result(200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-30T00:00:00Z")))
+    monthly_r3 = _reader_result(200, _go_usage_body(monthly=("rate-limited", 100, "2027-02-01T00:00:00Z")))
+    reader = MockGoUsageReader(
+        {
+            "cred_go_a": [weekly_r1, weekly_r1, weekly_r2, monthly_r3],
+            "cred_go_b": [weekly_r2],
+        }
+    )
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={
+            "dep-go-1": "cred_go_a",
+            "dep-go-2": "cred_go_a",
+            "dep-go-3": "cred_go_b",
+        },
+    )
+
+    await _run_go_failure(callback, client_call_id="req-go-1", deployment_id="dep-go-1")
+    await callback.wait_for_background_tasks()
+    await _run_go_failure(callback, client_call_id="req-go-2", deployment_id="dep-go-2")
+    await callback.wait_for_background_tasks()
+    await _run_go_failure(callback, client_call_id="req-go-3", deployment_id="dep-go-1")
+    await callback.wait_for_background_tasks()
+    await _run_go_failure(callback, client_call_id="req-go-4", deployment_id="dep-go-3")
+    await callback.wait_for_background_tasks()
+    await _run_go_failure(callback, client_call_id="req-go-5", deployment_id="dep-go-1")
+    await callback.wait_for_background_tasks()
+
+    assert reader.calls == ["cred_go_a", "cred_go_a", "cred_go_a", "cred_go_b", "cred_go_a"]
+    assert len(transport.events) == 4
+    assert [event["subscription"] for event in transport.events] == [
+        "cred_go_a",
+        "cred_go_a",
+        "cred_go_b",
+        "cred_go_a",
+    ]
+    assert [event["windows"][0]["name"] for event in transport.events] == [
+        "weekly",
+        "weekly",
+        "weekly",
+        "monthly",
+    ]
+    assert [event["windows"][0]["reset_at"] for event in transport.events] == [
+        "2026-12-23T00:00:00.000Z",
+        "2026-12-30T00:00:00.000Z",
+        "2026-12-30T00:00:00.000Z",
+        "2027-02-01T00:00:00.000Z",
+    ]
+    for event in transport.events:
+        _assert_safe(event)
+
+
+@pytest.mark.asyncio
+async def test_go_403_entitlement_error_is_separate_access_lost_signal() -> None:
+    transport = RecordingTransport()
+    reader = MockGoUsageReader(
+        {
+            "cred_go_a": [
+                _reader_result(403, {"error": {"code": "EntitlementError", "message": SECRET_SENTINEL}}),
+                _reader_result(403, {"error": {"type": "EntitlementError"}}),
+            ]
+        }
+    )
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-go-1": "cred_go_a"},
+    )
+
+    await _run_go_failure(callback, client_call_id="req-go-access-1", deployment_id="dep-go-1", status_code=403)
+    await callback.wait_for_background_tasks()
+    await _run_go_failure(callback, client_call_id="req-go-access-2", deployment_id="dep-go-1", status_code=403)
+    await callback.wait_for_background_tasks()
+
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert event == {
+        "model_group": "base",
+        "subscription": "cred_go_a",
+        "deployment_id": "dep-go-1",
+        "attempt": 1,
+        "order": 1,
+        "event": "litellm_subscription_access_lost",
+        "provider": "opencode_go",
+        "usage_status": 403,
+        "reason": "EntitlementError",
+    }
+    _assert_safe(event)
+    text = format_telegram_message(event)
+    assert "LiteLLM subscription access lost: base" in text
+    assert "usage status: 403" in text
+    assert "reason: EntitlementError" in text
+    assert SECRET_SENTINEL not in text
+    _assert_safe(text)
+
+
+@pytest.mark.asyncio
+async def test_go_usage_reader_failure_is_isolated_and_safe(caplog) -> None:
+    transport = RecordingTransport()
+    reader = MockGoUsageReader({"cred_go_a": RuntimeError(f"reader down {SECRET_SENTINEL} {UPSTREAM_ECHO}")})
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-go-1": "cred_go_a"},
+    )
+    request = await ProxyRequest("req-go-reader-fail", "base").bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-go-1",
+        order=1,
+        deployment_model="opencode_go/glm-5.3",
+        custom_llm_provider="opencode_go",
+    )
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(kwargs),
+        ProviderError("go failed", status_code=429),
+        None,
+    )
+    response = await request.fail(callback, ProviderError("go failed", status_code=429))
+    await callback.wait_for_background_tasks()
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 429
+    assert [event["event"] for event in transport.events] == ["litellm_route_exhausted"]
+    _assert_safe(transport.events[0])
+    _assert_safe(response.detail)
+    assert SECRET_SENTINEL not in caplog.text
+    assert UPSTREAM_ECHO not in caplog.text
     assert callback._states == {}
     assert callback._request_token.get() is None
 
 
 @pytest.mark.asyncio
-async def test_subscription_exhaustion_deduplicates_one_window_and_separates_subscriptions() -> None:
+async def test_confirmed_go_limit_keeps_single_separate_route_exhausted_event_on_full_failure() -> None:
     transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-
-    async def exhaust(deployment_id: str, reset: str) -> None:
-        request = await ProxyRequest(f"req-{deployment_id}-{reset}", "base").bind(callback)
-        kwargs = request.deployment_kwargs(deployment_group="base", deployment_id=deployment_id, order=1)
-        await callback.async_pre_call_deployment_hook(kwargs, None)
-        await callback.async_post_call_failure_deployment_hook(
-            request.failure_deployment_data(kwargs),
-            SubscriptionLimitError(
-                {
-                    "anthropic-ratelimit-unified-status": "rejected",
-                    "anthropic-ratelimit-unified-reset": reset,
-                }
-            ),
-            None,
-        )
-        await callback.async_post_call_success_hook(request.data, None, object())
-
-    await exhaust("dep-base-order1", "2026-12-22T20:00:00Z")
-    await exhaust("dep-base-order1", "2026-12-22T20:00:00Z")
-    assert len(transport.events) == 1
-    await exhaust("dep-base-order1", "2026-12-22T21:00:00Z")
-    assert len(transport.events) == 2
-    assert transport.events[1]["window_reset"] == "2026-12-22T21:00:00Z"
-    await exhaust("dep-base-order2", "2026-12-22T21:00:00Z")
-    assert len(transport.events) == 3
-    assert [event["deployment_id"] for event in transport.events] == [
-        "dep-base-order1",
-        "dep-base-order1",
-        "dep-base-order2",
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status_code", "headers"),
-    [
-        (429, {}),
-        (403, {"anthropic-ratelimit-unified-status": "allowed"}),
-        (429, {"anthropic-ratelimit-unified-status": "allowed_warning"}),
-        (429, {"anthropic-ratelimit-unified-overage-status": "rejected"}),
-        (429, {"retry-after": "60"}),
-        (None, None),
-    ],
-)
-async def test_ordinary_failures_do_not_signal_subscription_exhaustion(
-    status_code: int | None, headers: Mapping[str, str] | None
-) -> None:
-    transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-    request = await ProxyRequest("req-ordinary-failure", "base").bind(callback)
-    first_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
-    await callback.async_pre_call_deployment_hook(first_kwargs, None)
-    exception: Exception = (
-        ProviderError(f"network error {UPSTREAM_ECHO}", status_code=status_code)
-        if headers is None
-        else SubscriptionLimitError(headers, status_code=status_code if status_code is not None else 429)
+    reader = MockGoUsageReader(
+        {"cred_go_a": _reader_result(200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z")))}
     )
-    await callback.async_post_call_failure_deployment_hook(
-        request.failure_deployment_data(first_kwargs), exception, None
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-go-1": "cred_go_a"},
     )
-    second_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order2", order=2)
-    await callback.async_pre_call_deployment_hook(second_kwargs, None)
-    await callback.async_post_call_success_hook(request.data, None, object())
-
-    assert transport.events == []
-    assert callback._states == {}
-
-
-@pytest.mark.asyncio
-async def test_explicit_non_oauth_stamp_does_not_signal_subscription_exhaustion() -> None:
-    transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-    request = await ProxyRequest("req-api-key-limit", "base").bind(callback)
-    first_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
-    metadata = first_kwargs["metadata"]
-    assert isinstance(metadata, dict)
-    metadata["used_client_oauth_token"] = False
-    await callback.async_pre_call_deployment_hook(first_kwargs, None)
-    await callback.async_post_call_failure_deployment_hook(
-        request.failure_deployment_data(first_kwargs),
-        SubscriptionLimitError(
-            {
-                "anthropic-ratelimit-unified-status": "rejected",
-                "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
-            }
-        ),
-        None,
+    request = await ProxyRequest("req-go-total", "base").bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-go-1",
+        order=1,
+        deployment_model="opencode_go/glm-5.3",
+        custom_llm_provider="opencode_go",
     )
-    await callback.async_post_call_success_hook(request.data, None, object())
-
-    assert transport.events == []
-
-
-@pytest.mark.asyncio
-async def test_confirmed_signal_reads_structured_headers_from_litellm_rate_limit_response() -> None:
-    transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-    request = await ProxyRequest("req-real-rate-limit", "base").bind(callback)
-    kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
     await callback.async_pre_call_deployment_hook(kwargs, None)
-    response = httpx.Response(
-        429,
-        headers={
-            "anthropic-ratelimit-unified-status": "rejected",
-            "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
-        },
-        request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
-    )
-    error = RateLimitError(
-        f"rate limited {UPSTREAM_ECHO} {PROMPT_SENTINEL}",
-        llm_provider="anthropic",
-        model="claude-test",
-        response=response,
-    )
-    await callback.async_post_call_failure_deployment_hook(request.failure_deployment_data(kwargs), error, None)
-    await callback.async_post_call_success_hook(request.data, None, object())
-
-    assert len(transport.events) == 1
-    event = transport.events[0]
-    assert event["event"] == "litellm_subscription_exhausted"
-    assert event["status_code"] == 429
-    assert event["error_type"] == "RateLimitError"
-    assert event["window_reset"] == "2026-12-22T20:00:00Z"
-    _assert_safe(event)
-
-
-@pytest.mark.asyncio
-async def test_confirmed_subscription_exhaustion_keeps_separate_single_route_exhausted_signal() -> None:
-    transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
-    request = await ProxyRequest("req-subscription-total", "smart").bind(callback)
-    first_kwargs = request.deployment_kwargs(
-        deployment_group="smart", deployment_id="dep-smart-order1", order=1, call_stream=True
-    )
-    await callback.async_pre_call_deployment_hook(first_kwargs, None)
     await callback.async_post_call_failure_deployment_hook(
-        request.failure_deployment_data(first_kwargs),
-        SubscriptionLimitError(
-            {
-                "anthropic-ratelimit-unified-status": "rejected",
-                "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
-            }
-        ),
-        None,
-    )
-    second_kwargs = request.deployment_kwargs(
-        deployment_group="smart", deployment_id="dep-smart-order2", order=2, call_stream=True
-    )
-    await callback.async_pre_call_deployment_hook(second_kwargs, None)
-    await callback.async_post_call_failure_deployment_hook(
-        request.failure_deployment_data(second_kwargs),
-        ProviderError("ORDER2_FAILED", status_code=502),
+        request.failure_deployment_data(kwargs),
+        ProviderError(f"go failed {UPSTREAM_ECHO} {PROMPT_SENTINEL}", status_code=429),
         None,
     )
     response = await request.fail(
-        callback,
-        ProviderError(f"ORDER2_FAILED {UPSTREAM_ECHO} {PROMPT_SENTINEL}", status_code=502),
+        callback, ProviderError(f"final failed {UPSTREAM_ECHO} {PROMPT_SENTINEL}", status_code=502)
     )
+    await callback.wait_for_background_tasks()
 
-    assert [event["event"] for event in transport.events] == [
-        "litellm_subscription_exhausted",
-        "litellm_route_exhausted",
-    ]
-    assert transport.events[0]["deployment_id"] == "dep-smart-order1"
-    route_event = transport.events[1]
-    assert route_event["model_group"] == "smart"
-    assert route_event["status_code"] == 502
-    assert len(route_event["attempts"]) == 2
+    events = [event["event"] for event in transport.events]
+    assert events.count("litellm_route_exhausted") == 1
+    assert events.count("litellm_subscription_exhausted") == 1
     assert isinstance(response, HTTPException)
     assert response.status_code == 502
     for event in transport.events:
         _assert_safe(event)
     _assert_safe(response.detail)
+    assert callback._states == {}
 
 
 @pytest.mark.asyncio
-async def test_prefixed_overage_in_use_header_is_confirmed_signal_once_without_known_reset() -> None:
+async def test_chatgpt_and_client_error_type_metadata_are_not_classified_without_go_confirmation() -> None:
     transport = RecordingTransport()
-    callback = RouteExhaustionAlertCallback(transport=transport)
+    reader = MockGoUsageReader(
+        {"dep-chatgpt": _reader_result(200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z")))}
+    )
+    callback = RouteExhaustionAlertCallback(transport=transport, go_usage_reader=reader)
+    request = await ProxyRequest("req-chatgpt", "base").bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-chatgpt",
+        order=1,
+        deployment_model="chatgpt/gpt-6.3-astra",
+    )
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    metadata["error_type"] = "provider.go-limit"
+    metadata["subscription"] = "dep-chatgpt"
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(kwargs),
+        ProviderError("usage limit", status_code=429),
+        None,
+    )
+    await callback.async_post_call_success_hook(request.data, None, object())
+    await callback.wait_for_background_tasks()
 
-    async def exhaust() -> None:
-        request = await ProxyRequest("req-overage", "base").bind(callback)
-        kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
-        await callback.async_pre_call_deployment_hook(kwargs, None)
-        await callback.async_post_call_failure_deployment_hook(
-            request.failure_deployment_data(kwargs),
-            SubscriptionLimitError(
-                {
-                    "llm_provider-anthropic-ratelimit-unified-status": "allowed",
-                    "llm_provider-anthropic-ratelimit-unified-overage-in-use": "true",
-                    "anthropic-ratelimit-unified-reset": f"raw {SECRET_SENTINEL}",
-                }
-            ),
-            None,
-        )
-        await callback.async_post_call_success_hook(request.data, None, object())
-
-    await exhaust()
-    await exhaust()
-
-    assert len(transport.events) == 1
-    event = transport.events[0]
-    assert event["event"] == "litellm_subscription_exhausted"
-    assert event["subscription_status"] == "allowed"
-    assert event["overage_in_use"] is True
-    assert "window_reset" not in event
-    _assert_safe(event)
-    text = format_telegram_message(event)
-    assert "overage in use: true" in text
-    assert SECRET_SENTINEL not in text
-    _assert_safe(text)
+    assert reader.calls == []
+    assert transport.events == []
+    assert callback._states == {}
 
 
 def test_format_telegram_message_is_safe_and_contains_attempts() -> None:
