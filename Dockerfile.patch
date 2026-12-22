@@ -12,6 +12,7 @@ COPY --chown=65532:65532 litellm/llms/openai/image_edit/transformation.py /tmp/p
 COPY --chown=65532:65532 litellm/llms/openai/image_generation/gpt_transformation.py /tmp/patch/openai_image_generation_gpt_transformation.py
 COPY --chown=65532:65532 litellm/types/images/main.py /tmp/patch/images_types_main.py
 COPY --chown=65532:65532 litellm/proxy/hooks/route_exhaustion_alerts.py /tmp/patch/route_exhaustion_alerts.py
+COPY --chown=65532:65532 litellm/proxy/hooks/owner_alert_transport.py /tmp/patch/owner_alert_transport.py
 
 RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(litellm.__file__))')" && \
     cp /tmp/patch/images_main.py "$LITELLM_DIR/images/main.py" && \
@@ -22,6 +23,7 @@ RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(lite
     cp /tmp/patch/openai_image_generation_gpt_transformation.py "$LITELLM_DIR/llms/openai/image_generation/gpt_transformation.py" && \
     cp /tmp/patch/images_types_main.py "$LITELLM_DIR/types/images/main.py" && \
     cp /tmp/patch/route_exhaustion_alerts.py "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py" && \
+    cp /tmp/patch/owner_alert_transport.py "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py" && \
     rm -rf /tmp/patch && \
     python3 -m compileall -q \
         "$LITELLM_DIR/images/main.py" \
@@ -31,4 +33,5 @@ RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(lite
         "$LITELLM_DIR/llms/openai/image_edit/transformation.py" \
         "$LITELLM_DIR/llms/openai/image_generation/gpt_transformation.py" \
         "$LITELLM_DIR/types/images/main.py" \
-        "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py"
+        "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py" \
+        "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py"

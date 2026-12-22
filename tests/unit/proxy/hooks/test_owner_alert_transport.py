@@ -1,17 +1,25 @@
 import json
 import logging
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from litellm.proxy.hooks import owner_alert_transport
 from litellm.proxy.hooks.owner_alert_transport import (
     OwnerAlertTransport,
     OwnerAlertTransportError,
 )
-from litellm.proxy.hooks.route_exhaustion_alerts import format_telegram_message
+from litellm.proxy.hooks.route_exhaustion_alerts import (
+    GO_USAGE_URL,
+    GoUsageHttpAdapter,
+    RouteExhaustionAlertCallback,
+    format_telegram_message,
+)
 
 TOKEN_SENTINEL = "123456789:TEST_TOKEN_NOT_REAL"
 CHAT_ID_SENTINEL = "700000001"
@@ -395,3 +403,359 @@ async def test_httpx_and_httpcore_logs_are_suppressed_only_during_send(caplog: p
     assert markers[1] in caplog.text
     assert TOKEN_SENTINEL not in caplog.text
     assert PROXY_SENTINEL not in caplog.text
+
+
+class GoRateLimitError(Exception):
+    status_code = 429
+
+
+class ServiceUnavailableError(Exception):
+    status_code = 503
+
+
+class BadGatewayError(Exception):
+    status_code = 502
+
+
+def _usage_body() -> dict[str, object]:
+    return {
+        "usage": {
+            "weekly": {
+                "status": "rate-limited",
+                "percent": 100,
+                "resetsAt": "2026-12-23T00:00:00Z",
+            }
+        }
+    }
+
+
+def _go_http_get(handler: Callable[[httpx.Request], Awaitable[httpx.Response]]) -> Callable:
+    async def http_get(url: str, headers: Mapping[str, str], timeout: float) -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=httpx.Timeout(timeout),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            return await client.get(url, headers=headers)
+
+    return http_get
+
+
+def _deployment_kwargs(
+    data: Mapping[str, object],
+    *,
+    deployment_id: str,
+    order: int,
+    deployment_model: str = "openai/mock",
+    provider: str | None = None,
+) -> dict[str, object]:
+    metadata: dict[str, object] = {
+        "deployment_model_name": "base",
+        "model_group": "base",
+        "original_model_group": "base",
+        "deployment": deployment_model,
+        "api_base": "https://upstream.invalid/v1",
+        "model_info": {"id": deployment_id},
+    }
+    if provider is not None:
+        metadata["custom_llm_provider"] = provider
+    return {
+        "litellm_call_id": data.get("litellm_call_id"),
+        "litellm_logging_obj": data.get("litellm_logging_obj"),
+        "model": deployment_model,
+        "order": order,
+        "api_key": RAW_KEY_SENTINEL,
+        "api_base": "https://upstream.invalid/v1",
+        "messages": [{"role": "user", "content": f"{RAW_PROMPT_SENTINEL} {RAW_KEY_SENTINEL}"}],
+        "model_info": {"id": deployment_id},
+        "metadata": metadata,
+        "custom_llm_provider": provider,
+    }
+
+
+async def _bind_request(callback: RouteExhaustionAlertCallback, call_id: str) -> dict[str, object]:
+    logging_obj = SimpleNamespace(litellm_call_id=call_id)
+    data: dict[str, object] = {
+        "litellm_call_id": call_id,
+        "model": "base",
+        "metadata": {"litellm_call_id": call_id, "order": 99},
+        "litellm_logging_obj": logging_obj,
+    }
+    await callback.async_pre_call_hook(None, None, data, "acompletion")
+    return data
+
+
+@pytest.mark.asyncio
+async def test_callback_go_adapter_owner_transport_mock_http_chain_reserve_dedup_and_full_failure() -> None:
+    usage_responses = [(200, _usage_body()), (200, _usage_body())]
+    go_requests: list[httpx.Request] = []
+
+    async def go_handler(request: httpx.Request) -> httpx.Response:
+        go_requests.append(request)
+        status, body = usage_responses.pop(0)
+        return httpx.Response(status, json=body)
+
+    usage_key = f"go-usage-key-{RAW_KEY_SENTINEL}"
+    go_adapter = GoUsageHttpAdapter(
+        {"cred_native_go": usage_key},
+        http_get=_go_http_get(go_handler),
+        timeout_seconds=1.5,
+    )
+    telegram_requests: list[tuple[httpx.Request, dict[str, object]]] = []
+
+    async def telegram_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(await request.aread())
+        telegram_requests.append((request, payload))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(telegram_requests)}})
+
+    owner_transport, factory_calls = _make_transport(telegram_handler)
+    callback = RouteExhaustionAlertCallback(
+        transport=owner_transport,
+        go_usage_reader=go_adapter,
+        go_subscription_by_deployment={"dep-native-go": "cred_native_go"},
+    )
+
+    async def fail_go_then_reserve_success(index: int) -> None:
+        data = await _bind_request(callback, f"req-native-go-{index}")
+        go_kwargs = _deployment_kwargs(
+            data,
+            deployment_id="dep-native-go",
+            order=1,
+            deployment_model="opencode_go/deepseek-v4.1-flash",
+            provider="opencode_go",
+        )
+        await callback.async_pre_call_deployment_hook(go_kwargs, None)
+        await callback.async_post_call_failure_deployment_hook(
+            MappingProxyType(go_kwargs),
+            GoRateLimitError(f"go limit {RAW_PROMPT_SENTINEL} {RAW_KEY_SENTINEL}"),
+            None,
+        )
+        reserve_kwargs = _deployment_kwargs(
+            data,
+            deployment_id="dep-reserve",
+            order=2,
+            deployment_model="openai/gpt-4o-mini",
+            provider="openai",
+        )
+        await callback.async_pre_call_deployment_hook(reserve_kwargs, None)
+        await callback.async_post_call_success_hook(data, None, object())
+        await callback.wait_for_background_tasks()
+
+    await fail_go_then_reserve_success(1)
+    assert len(go_requests) == 1
+    assert go_requests[0].method == "GET"
+    assert str(go_requests[0].url) == GO_USAGE_URL
+    assert go_requests[0].headers["authorization"] == f"Bearer {usage_key}"
+    assert len(telegram_requests) == 1
+    assert factory_calls == [(PROXY_SENTINEL, TIMEOUT_SECONDS)]
+    request, payload = telegram_requests[0]
+    assert request.method == "POST"
+    assert str(request.url) == f"https://api.telegram.org/bot{TOKEN_SENTINEL}/sendMessage"
+    assert set(payload) == {"chat_id", "text", "disable_web_page_preview"}
+    assert payload["chat_id"] == CHAT_ID_SENTINEL
+    assert payload["disable_web_page_preview"] is True
+    text = str(payload["text"])
+    assert "LiteLLM subscription exhausted: base" in text
+    assert "subscription: cred_native_go" in text
+    assert "deployment: dep-native-go" in text
+    assert "window weekly: status=rate-limited percent=100" in text
+    assert callback._states == {}
+    assert callback._request_token.get() is None
+
+    await fail_go_then_reserve_success(2)
+    assert len(go_requests) == 2
+    assert len(telegram_requests) == 1
+    assert len(factory_calls) == 1
+    assert callback._states == {}
+
+    data = await _bind_request(callback, "req-full-failure")
+    first_kwargs = _deployment_kwargs(data, deployment_id="dep-base-order1", order=1)
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        MappingProxyType(first_kwargs),
+        ServiceUnavailableError(f"first {RAW_PROMPT_SENTINEL}"),
+        None,
+    )
+    second_kwargs = _deployment_kwargs(data, deployment_id="dep-base-order2", order=2)
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        MappingProxyType(second_kwargs),
+        BadGatewayError(f"second {RAW_PROMPT_SENTINEL}"),
+        None,
+    )
+    failure_data = {key: value for key, value in data.items() if key != "litellm_logging_obj"}
+    response = await callback.async_post_call_failure_hook(
+        failure_data,
+        BadGatewayError(f"final {RAW_PROMPT_SENTINEL} {RAW_KEY_SENTINEL}"),
+        None,
+    )
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 502
+    assert response.detail == {
+        "error": "All configured routes failed",
+        "model_group": "base",
+        "attempts": [
+            {
+                "attempt": 1,
+                "deployment_id": "dep-base-order1",
+                "order": 1,
+                "status_code": 503,
+                "error_type": "ServiceUnavailableError",
+            },
+            {
+                "attempt": 2,
+                "deployment_id": "dep-base-order2",
+                "order": 2,
+                "status_code": 502,
+                "error_type": "BadGatewayError",
+            },
+        ],
+        "error_type": "BadGatewayError",
+    }
+    assert len(go_requests) == 2
+    assert len(telegram_requests) == 2
+    assert len(factory_calls) == 2
+    _, full_payload = telegram_requests[1]
+    assert full_payload["chat_id"] == CHAT_ID_SENTINEL
+    full_text = str(full_payload["text"])
+    assert "LiteLLM route exhausted: base" in full_text
+    assert "final status: 502" in full_text
+    assert "final error: BadGatewayError" in full_text
+    assert "attempt 1: order=1 deployment=dep-base-order1 status=503 error=ServiceUnavailableError" in full_text
+    assert "attempt 2: order=2 deployment=dep-base-order2 status=502 error=BadGatewayError" in full_text
+    for value in (
+        RAW_PROMPT_SENTINEL,
+        RAW_KEY_SENTINEL,
+        usage_key,
+        TOKEN_SENTINEL,
+        PROXY_SENTINEL,
+        "upstream.invalid",
+    ):
+        assert value not in text
+        assert value not in full_text
+        assert value not in json.dumps(response.detail)
+    assert callback._states == {}
+    assert callback._request_token.get() is None
+
+
+@pytest.mark.asyncio
+async def test_callback_chain_transport_failure_logs_are_sanitized(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    for name in (
+        "httpx",
+        "httpcore",
+        "httpcore.connection",
+        "httpcore.http11",
+        "httpcore.http2",
+        "httpcore.proxy",
+        "httpcore.socks",
+    ):
+        caplog.set_level(logging.DEBUG, logger=name)
+    usage_key = f"go-usage-key-{RAW_KEY_SENTINEL}"
+    failure_body_secret = "TELEGRAM_FAILURE_BODY_SECRET"
+
+    async def go_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_usage_body())
+
+    go_adapter = GoUsageHttpAdapter(
+        {"cred_native_go": usage_key},
+        http_get=_go_http_get(go_handler),
+        timeout_seconds=1.5,
+    )
+    telegram_attempts = 0
+
+    async def failing_telegram_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal telegram_attempts
+        telegram_attempts += 1
+        return httpx.Response(
+            500,
+            json={
+                "ok": False,
+                "description": f"{failure_body_secret} {TOKEN_SENTINEL} {PROXY_SENTINEL} {usage_key}",
+            },
+        )
+
+    owner_transport, factory_calls = _make_transport(failing_telegram_handler)
+    callback = RouteExhaustionAlertCallback(
+        transport=owner_transport,
+        go_usage_reader=go_adapter,
+        go_subscription_by_deployment={"dep-native-go": "cred_native_go"},
+    )
+
+    data = await _bind_request(callback, "req-log-subscription")
+    go_kwargs = _deployment_kwargs(
+        data,
+        deployment_id="dep-native-go",
+        order=1,
+        deployment_model="opencode_go/deepseek-v4.1-flash",
+        provider="opencode_go",
+    )
+    await callback.async_pre_call_deployment_hook(go_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        MappingProxyType(go_kwargs),
+        GoRateLimitError(f"limit {RAW_PROMPT_SENTINEL} {RAW_KEY_SENTINEL}"),
+        None,
+    )
+    await callback.wait_for_background_tasks()
+    await callback.async_post_call_success_hook(data, None, object())
+
+    assert telegram_attempts == 1
+    assert len(factory_calls) == 1
+    assert "subscription alert transport failed: OwnerAlertTransportError" in caplog.text
+
+    route_data = await _bind_request(callback, "req-log-route-failure")
+    route_kwargs = _deployment_kwargs(route_data, deployment_id="dep-base-order1", order=1)
+    await callback.async_pre_call_deployment_hook(route_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        MappingProxyType(route_kwargs),
+        ServiceUnavailableError(f"failed {RAW_PROMPT_SENTINEL} {RAW_KEY_SENTINEL}"),
+        None,
+    )
+    route_failure_data = {key: value for key, value in route_data.items() if key != "litellm_logging_obj"}
+    response = await callback.async_post_call_failure_hook(
+        route_failure_data,
+        BadGatewayError(f"final {RAW_PROMPT_SENTINEL} {RAW_KEY_SENTINEL}"),
+        None,
+    )
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 502
+    assert telegram_attempts == 2
+    assert "route exhaustion alert transport failed: OwnerAlertTransportError" in caplog.text
+    for secret in (
+        TOKEN_SENTINEL,
+        "TEST_TOKEN_NOT_REAL",
+        PROXY_SENTINEL,
+        "proxy-pass",
+        "proxy-user",
+        usage_key,
+        RAW_KEY_SENTINEL,
+        RAW_PROMPT_SENTINEL,
+        failure_body_secret,
+        "upstream.invalid",
+    ):
+        assert secret not in caplog.text
+        assert secret not in str(response.detail)
+    assert callback._states == {}
+
+
+def test_dockerfile_patch_includes_owner_alert_transport_with_existing_patches() -> None:
+    patch = (Path(__file__).resolve().parents[4] / "Dockerfile.patch").read_text()
+    assert (
+        "FROM ghcr.io/berriai/litellm:v1.114.2@sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3"
+        in patch
+    )
+    assert (
+        "COPY --chown=65532:65532 litellm/proxy/hooks/owner_alert_transport.py /tmp/patch/owner_alert_transport.py"
+    ) in patch
+    assert 'cp /tmp/patch/owner_alert_transport.py "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py" && \\' in patch
+    assert patch.count('"$LITELLM_DIR/proxy/hooks/owner_alert_transport.py"') >= 2
+    assert "COPY --chown=65532:65532 litellm/images/main.py /tmp/patch/images_main.py" in patch
+    assert (
+        "COPY --chown=65532:65532 litellm/proxy/hooks/route_exhaustion_alerts.py /tmp/patch/route_exhaustion_alerts.py"
+    ) in patch
+    assert (
+        'cp /tmp/patch/route_exhaustion_alerts.py "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py" && \\' in patch
+    )
