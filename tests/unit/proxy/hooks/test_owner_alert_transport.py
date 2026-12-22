@@ -772,6 +772,11 @@ def test_dockerfile_patch_covers_all_changed_runtime_files_and_streamcost() -> N
             "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py",
         ),
         (
+            "litellm/proxy/hooks/barabashka_alerts.py",
+            "barabashka_alerts.py",
+            "$LITELLM_DIR/proxy/hooks/barabashka_alerts.py",
+        ),
+        (
             "litellm/litellm_core_utils/routing_common_utils.py",
             "routing_common_utils.py",
             "$LITELLM_DIR/litellm_core_utils/routing_common_utils.py",

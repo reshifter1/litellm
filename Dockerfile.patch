@@ -13,6 +13,7 @@ COPY --chown=65532:65532 litellm/llms/openai/image_generation/gpt_transformation
 COPY --chown=65532:65532 litellm/types/images/main.py /tmp/patch/images_types_main.py
 COPY --chown=65532:65532 litellm/proxy/hooks/route_exhaustion_alerts.py /tmp/patch/route_exhaustion_alerts.py
 COPY --chown=65532:65532 litellm/proxy/hooks/owner_alert_transport.py /tmp/patch/owner_alert_transport.py
+COPY --chown=65532:65532 litellm/proxy/hooks/barabashka_alerts.py /tmp/patch/barabashka_alerts.py
 COPY --chown=65532:65532 litellm/litellm_core_utils/routing_common_utils.py /tmp/patch/routing_common_utils.py
 COPY --chown=65532:65532 litellm/router_attempt.py /tmp/patch/router_attempt.py
 COPY --chown=65532:65532 litellm/router_rust/invoke/shaping.py /tmp/patch/router_rust_invoke_shaping.py
@@ -27,6 +28,7 @@ RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(lite
     cp /tmp/patch/images_types_main.py "$LITELLM_DIR/types/images/main.py" && \
     cp /tmp/patch/route_exhaustion_alerts.py "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py" && \
     cp /tmp/patch/owner_alert_transport.py "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py" && \
+    cp /tmp/patch/barabashka_alerts.py "$LITELLM_DIR/proxy/hooks/barabashka_alerts.py" && \
     cp /tmp/patch/routing_common_utils.py "$LITELLM_DIR/litellm_core_utils/routing_common_utils.py" && \
     cp /tmp/patch/router_attempt.py "$LITELLM_DIR/router_attempt.py" && \
     cp /tmp/patch/router_rust_invoke_shaping.py "$LITELLM_DIR/router_rust/invoke/shaping.py" && \
@@ -41,6 +43,7 @@ RUN LITELLM_DIR="$(python3 -P -c 'import litellm, os; print(os.path.dirname(lite
         "$LITELLM_DIR/types/images/main.py" \
         "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py" \
         "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py" \
+        "$LITELLM_DIR/proxy/hooks/barabashka_alerts.py" \
         "$LITELLM_DIR/litellm_core_utils/routing_common_utils.py" \
         "$LITELLM_DIR/router_attempt.py" \
         "$LITELLM_DIR/router_rust/invoke/shaping.py"
