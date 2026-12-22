@@ -114,9 +114,11 @@ class ProxyRequest:
             "deployment": deployment_model,
             "api_base": URL_SENTINEL,
             "model_info": {"id": deployment_id},
-            "_litellm_deployment_group": deployment_group,
-            "_litellm_deployment_id": deployment_id,
         }
+        setattr(self.logging_obj, "_litellm_deployment_group", deployment_group)
+        setattr(self.logging_obj, "_litellm_deployment_id", deployment_id)
+        if hasattr(self.logging_obj, "_litellm_deployment_order"):
+            delattr(self.logging_obj, "_litellm_deployment_order")
         if custom_llm_provider is not None:
             metadata["custom_llm_provider"] = custom_llm_provider
         if previous_models is not None:
@@ -2059,6 +2061,7 @@ async def test_strict_isolation_ignores_metadata_spoof_for_smm() -> None:
             "order": 99,
         }
     )
+    assert not any(str(key).startswith("_litellm_deployment") for key in metadata)
 
     await callback.async_pre_call_deployment_hook(kwargs, None)
     assert callback._states == {}
@@ -2155,7 +2158,7 @@ async def test_attempt_ordinal_and_server_order_are_distinct_when_cooldown_skips
     )
     metadata = kwargs["metadata"]
     assert isinstance(metadata, dict)
-    metadata["_litellm_deployment_order"] = 2
+    setattr(request.logging_obj, "_litellm_deployment_order", 2)
     kwargs["order"] = 99
     metadata["order"] = 99
     await callback.async_pre_call_deployment_hook(kwargs, None)
@@ -2195,7 +2198,7 @@ async def test_attempt_ordinal_and_server_order_are_distinct_when_cooldown_skips
     )
     total_metadata = total_kwargs["metadata"]
     assert isinstance(total_metadata, dict)
-    total_metadata["_litellm_deployment_order"] = 2
+    setattr(total_request.logging_obj, "_litellm_deployment_order", 2)
     total_kwargs["order"] = 99
     total_metadata["order"] = 99
     await callback.async_pre_call_deployment_hook(total_kwargs, None)

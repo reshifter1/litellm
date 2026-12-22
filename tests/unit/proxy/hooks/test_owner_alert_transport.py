@@ -457,9 +457,13 @@ def _deployment_kwargs(
         "deployment": deployment_model,
         "api_base": "https://upstream.invalid/v1",
         "model_info": {"id": deployment_id},
-        "_litellm_deployment_group": "base",
-        "_litellm_deployment_id": deployment_id,
     }
+    logging_obj = data.get("litellm_logging_obj")
+    if logging_obj is not None:
+        setattr(logging_obj, "_litellm_deployment_group", "base")
+        setattr(logging_obj, "_litellm_deployment_id", deployment_id)
+        if hasattr(logging_obj, "_litellm_deployment_order"):
+            delattr(logging_obj, "_litellm_deployment_order")
     if provider is not None:
         metadata["custom_llm_provider"] = provider
     return {
@@ -743,21 +747,73 @@ async def test_callback_chain_transport_failure_logs_are_sanitized(caplog: pytes
     assert callback._states == {}
 
 
-def test_dockerfile_patch_includes_owner_alert_transport_with_existing_patches() -> None:
-    patch = (Path(__file__).resolve().parents[4] / "Dockerfile.patch").read_text()
+def test_dockerfile_patch_covers_all_changed_runtime_files_and_streamcost() -> None:
+    repo = Path(__file__).resolve().parents[4]
+    patch = (repo / "Dockerfile.patch").read_text()
     assert (
         "FROM ghcr.io/berriai/litellm:v1.114.2@sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3"
         in patch
     )
-    assert (
-        "COPY --chown=65532:65532 litellm/proxy/hooks/owner_alert_transport.py /tmp/patch/owner_alert_transport.py"
-    ) in patch
-    assert 'cp /tmp/patch/owner_alert_transport.py "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py" && \\' in patch
-    assert patch.count('"$LITELLM_DIR/proxy/hooks/owner_alert_transport.py"') >= 2
+    installs = [
+        ("litellm/cost/entry.py", "cost_entry.py", "$LITELLM_DIR/cost/entry.py"),
+        (
+            "litellm/litellm_core_utils/streaming_chunk_builder_utils.py",
+            "streaming_chunk_builder_utils.py",
+            "$LITELLM_DIR/litellm_core_utils/streaming_chunk_builder_utils.py",
+        ),
+        (
+            "litellm/proxy/hooks/route_exhaustion_alerts.py",
+            "route_exhaustion_alerts.py",
+            "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py",
+        ),
+        (
+            "litellm/proxy/hooks/owner_alert_transport.py",
+            "owner_alert_transport.py",
+            "$LITELLM_DIR/proxy/hooks/owner_alert_transport.py",
+        ),
+        (
+            "litellm/litellm_core_utils/routing_common_utils.py",
+            "routing_common_utils.py",
+            "$LITELLM_DIR/litellm_core_utils/routing_common_utils.py",
+        ),
+        ("litellm/router_attempt.py", "router_attempt.py", "$LITELLM_DIR/router_attempt.py"),
+        (
+            "litellm/router_rust/invoke/shaping.py",
+            "router_rust_invoke_shaping.py",
+            "$LITELLM_DIR/router_rust/invoke/shaping.py",
+        ),
+    ]
+    for source, temp_name, destination in installs:
+        assert f"COPY --chown=65532:65532 {source} /tmp/patch/{temp_name}" in patch
+        assert f'cp /tmp/patch/{temp_name} "{destination}" && \\' in patch
+        assert patch.count(f'"{destination}"') >= 2
+        assert (repo / source).is_file()
     assert "COPY --chown=65532:65532 litellm/images/main.py /tmp/patch/images_main.py" in patch
-    assert (
-        "COPY --chown=65532:65532 litellm/proxy/hooks/route_exhaustion_alerts.py /tmp/patch/route_exhaustion_alerts.py"
-    ) in patch
-    assert (
-        'cp /tmp/patch/route_exhaustion_alerts.py "$LITELLM_DIR/proxy/hooks/route_exhaustion_alerts.py" && \\' in patch
+    for line in patch.splitlines():
+        if line.startswith("COPY "):
+            assert (repo / line.split()[2]).is_file()
+
+
+def test_router_attempt_stamps_trusted_routing_on_logging_obj_not_metadata() -> None:
+    from litellm.router_attempt import attempt_kwargs
+
+    logging_obj = SimpleNamespace()
+    deployment = {
+        "model_name": "base",
+        "model_info": {"id": "dep-server"},
+        "litellm_params": {"model": "openai/mock", "order": 2},
+    }
+    kwargs = attempt_kwargs(
+        "completion",
+        {"messages": [], "litellm_logging_obj": logging_obj},
+        deployment,
+        model_group="base",
+        default_litellm_params={},
+        timeout=None,
     )
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    assert not any(str(key).startswith("_litellm_deployment") for key in metadata)
+    assert logging_obj._litellm_deployment_group == "base"
+    assert logging_obj._litellm_deployment_id == "dep-server"
+    assert logging_obj._litellm_deployment_order == 2

@@ -16,9 +16,7 @@ from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.routing_common_utils import (
-    TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY,
-    TRUSTED_DEPLOYMENT_ID_METADATA_KEY,
-    TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY,
+    stamp_trusted_deployment_routing,
     without_router_only_kwargs,
 )
 
@@ -161,17 +159,8 @@ def attempt_kwargs(
             "model_info": model_info,
             "api_base": params.get("api_base"),
             "deployment_model_name": deployment.get("model_name"),
-            TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY: deployment.get("model_name"),
-            TRUSTED_DEPLOYMENT_ID_METADATA_KEY: model_info.get("id") if isinstance(model_info.get("id"), str) else None,
         }
     )
-    from litellm.utils import get_deployment_order
-
-    deployment_order = get_deployment_order(deployment)
-    if deployment_order is None:
-        metadata.pop(TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY, None)
-    else:
-        metadata[TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY] = deployment_order
     tags: Final = _as_list(params.get("tags"))
     if tags:
         merged: Final = list(_as_list(metadata.get("tags")))
@@ -182,6 +171,14 @@ def attempt_kwargs(
         call.setdefault(key, value)
     call[field] = metadata
     call["model_info"] = model_info
+    from litellm.utils import get_deployment_order
+
+    stamp_trusted_deployment_routing(
+        call.get("litellm_logging_obj"),
+        deployment_group=deployment.get("model_name"),
+        deployment_id=model_info.get("id") if isinstance(model_info.get("id"), str) else None,
+        deployment_order=get_deployment_order(deployment),
+    )
     if "timeout" not in call:
         deployment_timeout: Final = params.get("timeout")
         chosen: Final = deployment_timeout if deployment_timeout is not None else timeout

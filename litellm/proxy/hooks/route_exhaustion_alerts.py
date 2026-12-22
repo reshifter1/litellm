@@ -13,9 +13,9 @@ from datetime import datetime, timezone
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.routing_common_utils import (
-    TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY,
-    TRUSTED_DEPLOYMENT_ID_METADATA_KEY,
-    TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY,
+    TRUSTED_DEPLOYMENT_GROUP_ATTRIBUTE,
+    TRUSTED_DEPLOYMENT_ID_ATTRIBUTE,
+    TRUSTED_DEPLOYMENT_ORDER_ATTRIBUTE,
 )
 from litellm.types.utils import CallTypes
 
@@ -726,14 +726,15 @@ class RouteExhaustionAlertCallback(CustomLogger):
         return _safe_label(model_info.get("id"))
 
     @staticmethod
-    def _trusted_deployment_id(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> str | None:
-        deployment_id = _safe_label(metadata.get(TRUSTED_DEPLOYMENT_ID_METADATA_KEY))
-        if deployment_id is None:
-            return None
-        top_level_id = RouteExhaustionAlertCallback._deployment_id(kwargs)
-        if top_level_id is not None and top_level_id != deployment_id:
-            return None
-        return deployment_id
+    def _trusted_route(kwargs: Mapping[str, object]) -> tuple[str | None, str | None, int | None]:
+        logging_obj = kwargs.get("litellm_logging_obj")
+        if logging_obj is None:
+            return None, None, None
+        trusted_group = _safe_label(getattr(logging_obj, TRUSTED_DEPLOYMENT_GROUP_ATTRIBUTE, None))
+        deployment_id = _safe_label(getattr(logging_obj, TRUSTED_DEPLOYMENT_ID_ATTRIBUTE, None))
+        trusted_order = getattr(logging_obj, TRUSTED_DEPLOYMENT_ORDER_ATTRIBUTE, None)
+        order = trusted_order if isinstance(trusted_order, int) and not isinstance(trusted_order, bool) else None
+        return trusted_group, deployment_id, order
 
     @staticmethod
     def _apply_previous_models(state: _RequestState, metadata: Mapping[str, object]) -> None:
@@ -782,11 +783,11 @@ class RouteExhaustionAlertCallback(CustomLogger):
         if not _is_chat_call_type(call_type):
             return None
         metadata = _extract_metadata(kwargs)
-        trusted_group = _safe_label(metadata.get(TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY))
+        trusted_group, deployment_id, trusted_order = self._trusted_route(kwargs)
         if trusted_group is None or not self._is_target_group(trusted_group):
             return None
-        deployment_id = self._trusted_deployment_id(kwargs, metadata)
-        if deployment_id is None:
+        top_level_id = self._deployment_id(kwargs)
+        if deployment_id is None or (top_level_id is not None and top_level_id != deployment_id):
             return None
         tokens = self._candidate_request_tokens(kwargs)
         matching_token = next((candidate for candidate in tokens if candidate in self._states), None)
@@ -814,10 +815,7 @@ class RouteExhaustionAlertCallback(CustomLogger):
         if logging_obj is not None:
             self._bind_logging_obj(logging_obj, token)
         self._apply_previous_models(state, metadata)
-        attempt_order = len(state.attempts) + 1
-        trusted_order = metadata.get(TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY)
-        if isinstance(trusted_order, int) and not isinstance(trusted_order, bool):
-            attempt_order = trusted_order
+        attempt_order = len(state.attempts) + 1 if trusted_order is None else trusted_order
         state.attempts.append(_AttemptRecord(deployment_id=deployment_id, order=attempt_order))
         state.updated_at = now
         return None
@@ -998,13 +996,12 @@ class RouteExhaustionAlertCallback(CustomLogger):
         if token is None or state is None:
             return
         metadata = _extract_metadata(request_data)
-        trusted_group = _safe_label(metadata.get(TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY))
+        trusted_group, deployment_id, _ = self._trusted_route(request_data)
         if trusted_group is None or not self._is_target_group(trusted_group):
             return
         if state.model_group is not None and state.model_group != trusted_group:
             return
         self._apply_previous_models(state, metadata)
-        deployment_id = self._trusted_deployment_id(request_data, metadata)
         status_code, error_type = _exception_outcome(exception)
         self._record_attempt_outcome(
             token,
