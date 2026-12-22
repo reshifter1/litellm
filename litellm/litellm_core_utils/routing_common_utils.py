@@ -38,6 +38,9 @@ _V = TypeVar("_V")
 
 MID_STREAM_CONTINUATION_KWARG: Final = "_mid_stream_continuation"
 ROUTER_ONLY_CALL_KWARGS: Final = frozenset({"silent_model", "include_fallback_errors", MID_STREAM_CONTINUATION_KWARG})
+TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY: Final = "_litellm_deployment_group"
+TRUSTED_DEPLOYMENT_ID_METADATA_KEY: Final = "_litellm_deployment_id"
+TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY: Final = "_litellm_deployment_order"
 _DEPLOYMENT_ROWS_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
     tuple[Mapping[str, object], ...]
 )

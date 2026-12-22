@@ -114,6 +114,8 @@ class ProxyRequest:
             "deployment": deployment_model,
             "api_base": URL_SENTINEL,
             "model_info": {"id": deployment_id},
+            "_litellm_deployment_group": deployment_group,
+            "_litellm_deployment_id": deployment_id,
         }
         if custom_llm_provider is not None:
             metadata["custom_llm_provider"] = custom_llm_provider
@@ -748,7 +750,7 @@ async def test_missing_numeric_status_partial_stream_returns_neutral_safe_respon
         raise ProviderError(f"stream broke {UPSTREAM_ECHO}")
 
     collected: list[object] = []
-    with pytest.raises(ProviderError):
+    with pytest.raises(ProviderError):  # noqa: PT012
         async for chunk in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data):
             collected.append(chunk)
     assert collected == [{"choices": [{"delta": {"content": "PARTIAL_CONTENT"}}]}]
@@ -896,7 +898,7 @@ async def test_partial_stream_output_suppresses_alert_but_sanitizes_client_error
         raise ProviderError(f"stream broke prompt_echo={PROMPT_SENTINEL} {UPSTREAM_ECHO}", status_code=500)
 
     collected: list[object] = []
-    with pytest.raises(ProviderError):
+    with pytest.raises(ProviderError):  # noqa: PT012
         async for chunk in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data):
             collected.append(chunk)
     assert collected == [
@@ -1402,7 +1404,11 @@ async def test_ordinary_go_failure_429_or_403_without_confirmed_usage_is_not_lim
 ) -> None:
     transport = RecordingTransport()
     reader = MockGoUsageReader({"dep-go-1": reader_result})
-    callback = RouteExhaustionAlertCallback(transport=transport, go_usage_reader=reader)
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-go-1": "dep-go-1"},
+    )
     await _run_go_failure(
         callback,
         client_call_id="req-go-unconfirmed",
@@ -2016,3 +2022,196 @@ async def test_json_webhook_transport_uses_injected_sender_with_event_payload() 
     event = {"event": "litellm_route_exhausted", "model_group": "base", "attempts": []}
     await transport.send(event)
     assert sent == [("http://127.0.0.1:18080/sink", event)]
+
+
+@pytest.mark.asyncio
+async def test_strict_isolation_ignores_metadata_spoof_for_smm() -> None:
+    transport = RecordingTransport()
+
+    async def reader(subscription: str) -> object:
+        raise AssertionError("usage reader must not be called for SMM")
+
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"known_go_id": "cred_go"},
+    )
+    request = await ProxyRequest("req-smm-spoof", "smm").bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group="smm",
+        deployment_id="dep-smm",
+        order=1,
+        public_group="base",
+        deployment_model="openrouter/mock-smm",
+        custom_llm_provider="openrouter",
+    )
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    metadata.update(
+        {
+            "deployment_model_name": "base",
+            "model_group": "base",
+            "original_model_group": "base",
+            "model_info": {"id": "known_go_id"},
+            "custom_llm_provider": "opencode_go",
+            "deployment": "opencode_go/deepseek-v4.1-flash",
+            "subscription": "cred_go",
+            "order": 99,
+        }
+    )
+
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    assert callback._states == {}
+    assert not hasattr(request.logging_obj, callback._TOKEN_ATTRIBUTE)
+
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(kwargs),
+        ProviderError("smm failure before output", status_code=502),
+        None,
+    )
+
+    async def upstream() -> AsyncIterator[object]:
+        yield {"choices": [{"delta": {"content": "SMM_BEFORE"}}]}
+        yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+
+    chunks = [chunk async for chunk in callback.async_post_call_streaming_iterator_hook(None, upstream(), request.data)]
+    assert chunks == [
+        {"choices": [{"delta": {"content": "SMM_BEFORE"}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    response = await request.fail(callback, ProviderError("smm final error", status_code=502))
+    assert response is None
+    assert transport.events == []
+    assert callback._states == {}
+    assert callback._request_token.get() is None
+    assert not hasattr(request.logging_obj, callback._TOKEN_ATTRIBUTE)
+
+
+@pytest.mark.asyncio
+async def test_go_usage_requires_explicit_known_server_deployment_id_mapping() -> None:
+    transport = RecordingTransport()
+    reader_calls: list[str] = []
+
+    async def reader(subscription: str) -> object:
+        reader_calls.append(subscription)
+        return _reader_result(200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z")))
+
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"known_go_id": "cred_go"},
+    )
+    request = await ProxyRequest("req-unknown-go", "base").bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="unknown_go_id",
+        order=1,
+        deployment_model="opencode_go/glm-5.3",
+        custom_llm_provider="opencode_go",
+    )
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    metadata.update(
+        {
+            "model_info": {"id": "known_go_id"},
+            "custom_llm_provider": "opencode_go",
+            "deployment": "opencode_go/glm-5.3",
+            "subscription": "cred_go",
+        }
+    )
+
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(kwargs),
+        ProviderError("go 429", status_code=429),
+        None,
+    )
+    await callback.async_post_call_success_hook(request.data, None, object())
+    await callback.wait_for_background_tasks()
+
+    assert reader_calls == []
+    assert transport.events == []
+    assert callback._states == {}
+
+
+@pytest.mark.asyncio
+async def test_attempt_ordinal_and_server_order_are_distinct_when_cooldown_skips_first_deployment() -> None:
+    transport = RecordingTransport()
+    reader = MockGoUsageReader(
+        {"cred_go": _reader_result(200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z")))}
+    )
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-go-order2": "cred_go"},
+    )
+    request = await ProxyRequest("req-order2-only", "base").bind(callback)
+    kwargs = request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-go-order2",
+        order=2,
+        deployment_model="opencode_go/glm-5.3",
+        custom_llm_provider="opencode_go",
+    )
+    metadata = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    metadata["_litellm_deployment_order"] = 2
+    kwargs["order"] = 99
+    metadata["order"] = 99
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(kwargs),
+        ProviderError("go 429", status_code=429),
+        None,
+    )
+    await callback.async_post_call_success_hook(request.data, None, object())
+    await callback.wait_for_background_tasks()
+
+    assert transport.events == [
+        {
+            "model_group": "base",
+            "subscription": "cred_go",
+            "deployment_id": "dep-go-order2",
+            "attempt": 1,
+            "order": 2,
+            "event": "litellm_subscription_exhausted",
+            "provider": "opencode_go",
+            "windows": [
+                {
+                    "name": "weekly",
+                    "status": "rate-limited",
+                    "percent": 100,
+                    "reset_at": "2026-12-23T00:00:00.000Z",
+                }
+            ],
+        }
+    ]
+
+    total_request = await ProxyRequest("req-order2-total", "base").bind(callback)
+    total_kwargs = total_request.deployment_kwargs(
+        deployment_group="base",
+        deployment_id="dep-base-order2",
+        order=2,
+    )
+    total_metadata = total_kwargs["metadata"]
+    assert isinstance(total_metadata, dict)
+    total_metadata["_litellm_deployment_order"] = 2
+    total_kwargs["order"] = 99
+    total_metadata["order"] = 99
+    await callback.async_pre_call_deployment_hook(total_kwargs, None)
+    response = await total_request.fail(callback, ProviderError("final failure", status_code=502))
+
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 502
+    assert len(transport.events) == 2
+    route_event = transport.events[1]
+    assert route_event["attempts"] == [
+        {
+            "attempt": 1,
+            "deployment_id": "dep-base-order2",
+            "order": 2,
+            "status_code": 502,
+            "error_type": "ProviderError",
+        }
+    ]
+    assert response.detail["attempts"] == route_event["attempts"]

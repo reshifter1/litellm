@@ -457,6 +457,8 @@ def _deployment_kwargs(
         "deployment": deployment_model,
         "api_base": "https://upstream.invalid/v1",
         "model_info": {"id": deployment_id},
+        "_litellm_deployment_group": "base",
+        "_litellm_deployment_id": deployment_id,
     }
     if provider is not None:
         metadata["custom_llm_provider"] = provider

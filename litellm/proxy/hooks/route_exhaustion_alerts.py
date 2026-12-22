@@ -12,6 +12,11 @@ from datetime import datetime, timezone
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.routing_common_utils import (
+    TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY,
+    TRUSTED_DEPLOYMENT_ID_METADATA_KEY,
+    TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY,
+)
 from litellm.types.utils import CallTypes
 
 _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -623,8 +628,11 @@ class RouteExhaustionAlertCallback(CustomLogger):
         self._clock = clock
         self._go_usage_reader = go_usage_reader
         self._go_subscription_by_deployment = {
-            str(deployment_id): str(subscription)
+            safe_deployment_id: safe_subscription
             for deployment_id, subscription in (go_subscription_by_deployment or {}).items()
+            for safe_deployment_id in (_safe_label(str(deployment_id)),)
+            for safe_subscription in (_safe_label(str(subscription)),)
+            if safe_deployment_id is not None and safe_subscription is not None
         }
         self._go_dedupe_keys: dict[tuple[str, ...], None] = {}
         self._background_tasks: set[asyncio.Task[None]] = set()
@@ -711,13 +719,21 @@ class RouteExhaustionAlertCallback(CustomLogger):
         return state
 
     @staticmethod
-    def _deployment_id(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> str | None:
+    def _deployment_id(kwargs: Mapping[str, object]) -> str | None:
         model_info = _as_mapping(kwargs.get("model_info"))
-        if model_info is None:
-            model_info = _as_mapping(metadata.get("model_info"))
         if model_info is None:
             return None
         return _safe_label(model_info.get("id"))
+
+    @staticmethod
+    def _trusted_deployment_id(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> str | None:
+        deployment_id = _safe_label(metadata.get(TRUSTED_DEPLOYMENT_ID_METADATA_KEY))
+        if deployment_id is None:
+            return None
+        top_level_id = RouteExhaustionAlertCallback._deployment_id(kwargs)
+        if top_level_id is not None and top_level_id != deployment_id:
+            return None
+        return deployment_id
 
     @staticmethod
     def _apply_previous_models(state: _RequestState, metadata: Mapping[str, object]) -> None:
@@ -757,9 +773,6 @@ class RouteExhaustionAlertCallback(CustomLogger):
             return None
         token = uuid.uuid4().hex
         self._request_token.set(token)
-        logging_obj = data_mapping.get("litellm_logging_obj")
-        if logging_obj is not None:
-            self._bind_logging_obj(logging_obj, token)
         self._prune(self._now(), keep=token)
         return None
 
@@ -769,8 +782,11 @@ class RouteExhaustionAlertCallback(CustomLogger):
         if not _is_chat_call_type(call_type):
             return None
         metadata = _extract_metadata(kwargs)
-        resolved_group = _safe_label(metadata.get("deployment_model_name"))
-        if resolved_group is None or not self._is_target_group(resolved_group):
+        trusted_group = _safe_label(metadata.get(TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY))
+        if trusted_group is None or not self._is_target_group(trusted_group):
+            return None
+        deployment_id = self._trusted_deployment_id(kwargs, metadata)
+        if deployment_id is None:
             return None
         tokens = self._candidate_request_tokens(kwargs)
         matching_token = next((candidate for candidate in tokens if candidate in self._states), None)
@@ -780,23 +796,29 @@ class RouteExhaustionAlertCallback(CustomLogger):
         now = self._now()
         self._prune(now, keep=token)
         existing = self._states.get(token)
-        if existing is not None and existing.model_group is not None and existing.model_group != resolved_group:
+        if existing is not None and existing.model_group is not None and existing.model_group != trusted_group:
             return None
         public_group = _safe_label(metadata.get("model_group")) or _safe_label(metadata.get("original_model_group"))
         if existing is not None and existing.requested_model is not None:
             requested_model = existing.requested_model
-        elif public_group is not None and public_group != resolved_group:
+        elif public_group is not None and public_group != trusted_group:
             requested_model = public_group
         else:
             requested_model = None
         state = self._get_or_create_state(
             token,
-            model_group=resolved_group,
+            model_group=trusted_group,
             requested_model=requested_model,
         )
+        logging_obj = kwargs.get("litellm_logging_obj")
+        if logging_obj is not None:
+            self._bind_logging_obj(logging_obj, token)
         self._apply_previous_models(state, metadata)
-        deployment_id = self._deployment_id(kwargs, metadata)
-        state.attempts.append(_AttemptRecord(deployment_id=deployment_id, order=len(state.attempts) + 1))
+        attempt_order = len(state.attempts) + 1
+        trusted_order = metadata.get(TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY)
+        if isinstance(trusted_order, int) and not isinstance(trusted_order, bool):
+            attempt_order = trusted_order
+        state.attempts.append(_AttemptRecord(deployment_id=deployment_id, order=attempt_order))
         state.updated_at = now
         return None
 
@@ -847,32 +869,8 @@ class RouteExhaustionAlertCallback(CustomLogger):
                     return attempt
         return state.attempts[-1] if state.attempts else None
 
-    @staticmethod
-    def _is_go_deployment(request_data: Mapping[str, object], metadata: Mapping[str, object]) -> bool:
-        for source in (request_data, metadata):
-            provider = source.get("custom_llm_provider")
-            if isinstance(provider, str) and provider.strip() == _GO_PROVIDER:
-                return True
-        for value in (
-            request_data.get("model"),
-            metadata.get("deployment"),
-            metadata.get("deployment_model_name"),
-        ):
-            if isinstance(value, str) and value.strip().startswith(f"{_GO_PROVIDER}/"):
-                return True
-        return False
-
-    def _go_subscription_for_deployment(
-        self,
-        deployment_id: str,
-        request_data: Mapping[str, object],
-        metadata: Mapping[str, object],
-    ) -> str | None:
-        if deployment_id in self._go_subscription_by_deployment:
-            return _safe_label(self._go_subscription_by_deployment[deployment_id])
-        if self._is_go_deployment(request_data, metadata):
-            return _safe_label(deployment_id)
-        return None
+    def _go_subscription_for_deployment(self, deployment_id: str) -> str | None:
+        return _safe_label(self._go_subscription_by_deployment.get(deployment_id))
 
     def _claim_go_dedupe_keys(self, keys: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
         fresh: list[tuple[str, ...]] = []
@@ -941,11 +939,8 @@ class RouteExhaustionAlertCallback(CustomLogger):
 
     def _schedule_go_usage_check(
         self,
-        request_data: Mapping[str, object],
-        metadata: Mapping[str, object],
         state: _RequestState,
         deployment_id: object,
-        exception: BaseException,
     ) -> None:
         reader = self._go_usage_reader
         if reader is None or state.model_group is None or not self._is_target_group(state.model_group):
@@ -957,7 +952,7 @@ class RouteExhaustionAlertCallback(CustomLogger):
         safe_deployment = _safe_label(deployment_id) or (attempt.deployment_id if attempt is not None else None)
         if safe_deployment is None:
             return
-        subscription = self._go_subscription_for_deployment(safe_deployment, request_data, metadata)
+        subscription = self._go_subscription_for_deployment(safe_deployment)
         if subscription is None:
             return
         attempt_index = (
@@ -1003,11 +998,13 @@ class RouteExhaustionAlertCallback(CustomLogger):
         if token is None or state is None:
             return
         metadata = _extract_metadata(request_data)
-        resolved_group = _safe_label(metadata.get("deployment_model_name"))
-        if resolved_group is not None and state.model_group is not None and state.model_group != resolved_group:
+        trusted_group = _safe_label(metadata.get(TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY))
+        if trusted_group is None or not self._is_target_group(trusted_group):
+            return
+        if state.model_group is not None and state.model_group != trusted_group:
             return
         self._apply_previous_models(state, metadata)
-        deployment_id = self._deployment_id(request_data, metadata)
+        deployment_id = self._trusted_deployment_id(request_data, metadata)
         status_code, error_type = _exception_outcome(exception)
         self._record_attempt_outcome(
             token,
@@ -1015,13 +1012,7 @@ class RouteExhaustionAlertCallback(CustomLogger):
             status_code=status_code,
             error_type=error_type,
         )
-        self._schedule_go_usage_check(
-            request_data,
-            metadata,
-            state,
-            deployment_id,
-            exception,
-        )
+        self._schedule_go_usage_check(state, deployment_id)
 
     async def async_post_call_success_hook(
         self,

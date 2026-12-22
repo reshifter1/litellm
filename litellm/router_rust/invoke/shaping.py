@@ -39,6 +39,9 @@ from litellm.litellm_core_utils.get_llm_provider_logic import declared_authentic
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_service_tier_timeout
 from litellm.litellm_core_utils.routing_common_utils import (
+    TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY,
+    TRUSTED_DEPLOYMENT_ID_METADATA_KEY,
+    TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY,
     deployment_model_id_pin,
     metadata_defaults_under_request,
     request_user_api_key_auth,
@@ -66,7 +69,7 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN, LlmProviders
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, get_deployment_order
 
 if TYPE_CHECKING:
     from litellm.redis.stores.router_usage import RouterUsage
@@ -808,15 +811,25 @@ def update_kwargs_with_deployment(
     metadata_variable_name: Final = get_router_metadata_variable_name(function_name=function_name)
     routing: Final = deployment.get(KUBERNETES_POD_ROUTING_KEY)
     metadata: Final = metadata_bucket(kwargs, metadata_variable_name)
+    trusted_deployment_id: Final = as_str_mapping(model_info).get("id")
     metadata.update(
         {
             "deployment": deployment_model,
             "model_info": model_info,
             "api_base": deployment_api_base,
             "deployment_model_name": deployment_model_name,
+            TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY: deployment_model_name,
+            TRUSTED_DEPLOYMENT_ID_METADATA_KEY: trusted_deployment_id
+            if isinstance(trusted_deployment_id, str)
+            else None,
             KUBERNETES_POD_ROUTING_KEY: routing,
         }
     )
+    deployment_order: Final = get_deployment_order(deployment)
+    if deployment_order is None:
+        metadata.pop(TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY, None)
+    else:
+        metadata[TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY] = deployment_order
     other_bucket: Final = "metadata" if metadata_variable_name == "litellm_metadata" else "litellm_metadata"
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:

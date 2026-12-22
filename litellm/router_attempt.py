@@ -15,7 +15,12 @@ from typing import Final
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
-from litellm.litellm_core_utils.routing_common_utils import without_router_only_kwargs
+from litellm.litellm_core_utils.routing_common_utils import (
+    TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY,
+    TRUSTED_DEPLOYMENT_ID_METADATA_KEY,
+    TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY,
+    without_router_only_kwargs,
+)
 
 # Request keys the router reads to route the call; the deployment call never receives them.
 ROUTING_KEYS: Final = frozenset(
@@ -156,8 +161,17 @@ def attempt_kwargs(
             "model_info": model_info,
             "api_base": params.get("api_base"),
             "deployment_model_name": deployment.get("model_name"),
+            TRUSTED_DEPLOYMENT_GROUP_METADATA_KEY: deployment.get("model_name"),
+            TRUSTED_DEPLOYMENT_ID_METADATA_KEY: model_info.get("id") if isinstance(model_info.get("id"), str) else None,
         }
     )
+    from litellm.utils import get_deployment_order
+
+    deployment_order = get_deployment_order(deployment)
+    if deployment_order is None:
+        metadata.pop(TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY, None)
+    else:
+        metadata[TRUSTED_DEPLOYMENT_ORDER_METADATA_KEY] = deployment_order
     tags: Final = _as_list(params.get("tags"))
     if tags:
         merged: Final = list(_as_list(metadata.get("tags")))
