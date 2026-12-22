@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import math
 import re
@@ -93,6 +94,12 @@ _MAX_GO_DEDUPE_KEYS = 512
 _GO_USAGE_BODY_LIMIT = 1_000_000
 
 GoUsageReader = Callable[[str], Awaitable[object]]
+GoHttpGetter = Callable[[str, Mapping[str, str], float], object]
+GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+_DEFAULT_GO_USAGE_TIMEOUT = 5.0
+_MAX_GO_USAGE_TIMEOUT = 30.0
+_DEFAULT_GO_USAGE_MAX_BYTES = 64 * 1024
+_GO_USAGE_HTTP_BODY_LIMIT = _GO_USAGE_BODY_LIMIT
 
 
 def _go_percent(value: object) -> int | float | None:
@@ -192,6 +199,133 @@ def _go_reader_result(result: object) -> tuple[int | None, str | None]:
     if isinstance(status, bool) or not isinstance(status, int):
         return None, None
     return status, body if isinstance(body, str) else None
+
+
+def _bounded_positive_float(value: object, default: float, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    try:
+        numeric = float(value)
+    except OverflowError:
+        return default
+    if not math.isfinite(numeric) or numeric <= 0:
+        return default
+    return min(numeric, maximum)
+
+
+def _bounded_positive_int(value: object, default: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return default
+    return min(value, maximum)
+
+
+def _safe_header_text(value: object, *, limit: int = 256) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > limit or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return ""
+    return text
+
+
+class GoUsageHttpAdapter:
+    """Opt-in official Go usage reader; tests inject ``http_get`` instead of network."""
+
+    USAGE_URL = GO_USAGE_URL
+
+    def __init__(
+        self,
+        api_key_by_subscription: Mapping[str, str],
+        *,
+        http_get: GoHttpGetter | None = None,
+        timeout_seconds: float = _DEFAULT_GO_USAGE_TIMEOUT,
+        max_response_bytes: int = _DEFAULT_GO_USAGE_MAX_BYTES,
+        session: str = "",
+        user_agent: str = "",
+    ):
+        self._api_key_by_subscription = {
+            str(subscription): str(api_key) for subscription, api_key in api_key_by_subscription.items()
+        }
+        self._http_get: GoHttpGetter = http_get if callable(http_get) else self._default_http_get
+        self._timeout_seconds = _bounded_positive_float(
+            timeout_seconds, _DEFAULT_GO_USAGE_TIMEOUT, _MAX_GO_USAGE_TIMEOUT
+        )
+        self._max_response_bytes = _bounded_positive_int(
+            max_response_bytes, _DEFAULT_GO_USAGE_MAX_BYTES, _GO_USAGE_HTTP_BODY_LIMIT
+        )
+        self._session = _safe_header_text(session)
+        self._user_agent = _safe_header_text(user_agent)
+
+    async def _default_http_get(
+        self, url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> Mapping[str, object]:
+        import httpx
+
+        timeout = httpx.Timeout(timeout_seconds)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            async with client.stream("GET", url, headers=headers) as response:
+                chunks: list[bytes] = []
+                received = 0
+                async for chunk in response.aiter_bytes():
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    if received > self._max_response_bytes:
+                        return {"status_code": response.status_code, "text": ""}
+                    chunks.append(chunk)
+                text = b"".join(chunks).decode(response.encoding or "utf-8", "replace")
+                return {"status_code": response.status_code, "text": text}
+
+    @staticmethod
+    def _response_parts(response: object) -> tuple[int | None, str | None]:
+        if isinstance(response, Mapping):
+            status = response.get("status_code", response.get("status"))
+            body = response.get("text", response.get("body"))
+        else:
+            status = getattr(response, "status_code", getattr(response, "status", None))
+            body = getattr(response, "text", None)
+            if body is None:
+                body = getattr(response, "body", getattr(response, "content", None))
+        if isinstance(status, bool) or not isinstance(status, int):
+            return None, None
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", "replace")
+        return status, body if isinstance(body, str) else None
+
+    async def __call__(self, subscription: str) -> object:
+        safe_subscription = _safe_label(subscription)
+        if safe_subscription is None:
+            return None
+        api_key = self._api_key_by_subscription.get(safe_subscription)
+        if (
+            not isinstance(api_key, str)
+            or not api_key
+            or len(api_key) > 4096
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+        ):
+            return None
+        headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+        if self._session:
+            headers["x-opencode-session"] = self._session
+        if self._user_agent:
+            headers["User-Agent"] = self._user_agent
+        try:
+            call = self._http_get(self.USAGE_URL, headers, self._timeout_seconds)
+            if inspect.isawaitable(call):
+                response = await asyncio.wait_for(call, timeout=self._timeout_seconds)
+            else:
+                response = call
+        except Exception:
+            return {"status": 0, "body": ""}
+        try:
+            status, body = self._response_parts(response)
+            if status is None:
+                return {"status": 0, "body": ""}
+            if body and len(body.encode("utf-8", "replace")) > self._max_response_bytes:
+                body = ""
+            return {"status": status, "body": body or ""}
+        except Exception:
+            return {"status": 0, "body": ""}
 
 
 def _stream_failure_types(exception: BaseException) -> tuple[list[str], bool, str | None]:

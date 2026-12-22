@@ -1,15 +1,21 @@
 import asyncio
 import gc
 import json
+import time
 import weakref
 from collections.abc import AsyncIterator, Mapping
 from types import MappingProxyType, SimpleNamespace
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 
+import litellm
 from litellm.proxy.hooks.route_exhaustion_alerts import (
+    GO_USAGE_URL,
     AlertTransport,
+    GoUsageHttpAdapter,
     JsonWebhookTransport,
     RouteExhaustionAlertCallback,
     TelegramBotTransport,
@@ -1658,6 +1664,257 @@ async def test_chatgpt_and_client_error_type_metadata_are_not_classified_without
     assert reader.calls == []
     assert transport.events == []
     assert callback._states == {}
+
+
+@pytest.mark.asyncio
+async def test_go_usage_http_adapter_uses_fixed_url_server_binding_and_single_request() -> None:
+    calls: list[tuple[str, dict[str, str], float]] = []
+    api_key = f"go-usage-key-{SECRET_SENTINEL}"
+    usage_body = json.dumps(_go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z")))
+
+    async def http_get(url: str, headers: Mapping[str, str], timeout: float) -> object:
+        calls.append((url, dict(headers), timeout))
+        if len(calls) == 1:
+            return SimpleNamespace(status_code=200, text=usage_body)
+        return SimpleNamespace(
+            status_code=302,
+            headers={"location": f"https://evil.example/{SECRET_SENTINEL}"},
+            text="",
+        )
+
+    adapter = GoUsageHttpAdapter(
+        {"cred_native_go": api_key},
+        http_get=http_get,
+        timeout_seconds=2.5,
+        max_response_bytes=4096,
+        session="server-session-1",
+        user_agent="server-agent/1.0",
+    )
+
+    result = await adapter("cred_native_go")
+    assert result == {"status": 200, "body": usage_body}
+    assert calls == [
+        (
+            GO_USAGE_URL,
+            {
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+                "x-opencode-session": "server-session-1",
+                "User-Agent": "server-agent/1.0",
+            },
+            2.5,
+        )
+    ]
+    assert SECRET_SENTINEL not in json.dumps(result)
+    assert await adapter("cred_unknown") is None
+    assert await adapter(f"bad {SECRET_SENTINEL}") is None
+    assert len(calls) == 1
+
+    redirected = await adapter("cred_native_go")
+    assert len(calls) == 2
+    assert redirected == {"status": 302, "body": ""}
+    assert calls[1][0] == GO_USAGE_URL
+
+
+@pytest.mark.asyncio
+async def test_go_usage_http_adapter_bounds_timeout_response_and_isolates_errors() -> None:
+    secret = f"go-usage-secret-{SECRET_SENTINEL}"
+
+    async def slow_get(url: str, headers: Mapping[str, str], timeout: float) -> object:
+        await asyncio.sleep(1)
+        return SimpleNamespace(status_code=200, text="{}")
+
+    started = time.monotonic()
+    slow_adapter = GoUsageHttpAdapter({"cred_go": secret}, http_get=slow_get, timeout_seconds=0.01)
+    assert await slow_adapter("cred_go") == {"status": 0, "body": ""}
+    assert time.monotonic() - started < 0.5
+
+    async def huge_get(url: str, headers: Mapping[str, str], timeout: float) -> object:
+        return SimpleNamespace(
+            status_code=200,
+            text=json.dumps(_go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z"))) + "x" * 1024,
+        )
+
+    huge_adapter = GoUsageHttpAdapter({"cred_go": secret}, http_get=huge_get, timeout_seconds=1, max_response_bytes=128)
+    assert await huge_adapter("cred_go") == {"status": 200, "body": ""}
+
+    async def broken_get(url: str, headers: Mapping[str, str], timeout: float) -> object:
+        raise RuntimeError(f"boom {secret}")
+
+    broken_adapter = GoUsageHttpAdapter({"cred_go": secret}, http_get=broken_get, timeout_seconds=1)
+    result = await broken_adapter("cred_go")
+    assert result == {"status": 0, "body": ""}
+    assert secret not in repr(result)
+
+
+@pytest.mark.asyncio
+async def test_callback_integration_with_synthetic_native_go_reserve_dedup_and_errors() -> None:
+    transport = RecordingTransport()
+    usage_responses: list[object] = [
+        (200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z"))),
+        (200, _go_usage_body(weekly=("rate-limited", 100, "2026-12-23T00:00:00Z"))),
+        (403, {"error": {"type": "EntitlementError", "message": SECRET_SENTINEL}}),
+        RuntimeError(f"usage reader failed {UPSTREAM_ECHO} {SECRET_SENTINEL}"),
+    ]
+    usage_calls: list[tuple[str, dict[str, str], float]] = []
+    usage_key = f"go-usage-key-{SECRET_SENTINEL}"
+
+    async def usage_http_get(url: str, headers: Mapping[str, str], timeout: float) -> object:
+        usage_calls.append((url, dict(headers), timeout))
+        item = usage_responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        status, body = item if isinstance(item, tuple) else (0, "")
+        assert isinstance(status, int)
+        return SimpleNamespace(
+            status_code=status,
+            text=body if isinstance(body, str) else json.dumps(body),
+        )
+
+    reader = GoUsageHttpAdapter(
+        {"cred_native_go": usage_key},
+        http_get=usage_http_get,
+        timeout_seconds=1.5,
+        max_response_bytes=4096,
+        session="server-go-session",
+        user_agent="server-go-agent/1.0",
+    )
+    callback = RouteExhaustionAlertCallback(
+        transport=transport,
+        go_usage_reader=reader,
+        go_subscription_by_deployment={"dep-native-go": "cred_native_go"},
+    )
+
+    async def reserved_request(index: int) -> tuple[object, str]:
+        request = await ProxyRequest(f"req-native-go-{index}", "base").bind(callback)
+        kwargs = request.deployment_kwargs(
+            deployment_group="base",
+            deployment_id="dep-native-go",
+            order=1,
+            deployment_model="opencode_go/deepseek-v4.1-flash",
+            custom_llm_provider="opencode_go",
+        )
+        await callback.async_pre_call_deployment_hook(kwargs, None)
+        with pytest.raises(litellm.RateLimitError) as excinfo:
+            await litellm.acompletion(
+                model="opencode_go/deepseek-v4.1-flash",
+                api_key="synthetic-native-go-key",
+                api_base="https://opencode.ai/inference/go/openai/v1",
+                messages=[{"role": "user", "content": f"native go {index} {PROMPT_SENTINEL}"}],
+                max_retries=0,
+            )
+        native_error = excinfo.value
+        assert native_error.status_code == 429
+        await callback.async_post_call_failure_deployment_hook(
+            request.failure_deployment_data(kwargs), native_error, None
+        )
+        reserve = await litellm.acompletion(
+            model="openai/gpt-4o-mini",
+            api_key="synthetic-openai-key",
+            api_base="https://api.openai.com/v1",
+            messages=[{"role": "user", "content": "reserve"}],
+            max_retries=0,
+        )
+        reserve_kwargs = request.deployment_kwargs(
+            deployment_group="base",
+            deployment_id="dep-reserve",
+            order=2,
+            deployment_model="openai/gpt-4o-mini",
+            custom_llm_provider="openai",
+        )
+        await callback.async_pre_call_deployment_hook(reserve_kwargs, None)
+        await callback.async_post_call_success_hook(request.data, None, reserve)
+        await callback.wait_for_background_tasks()
+        return reserve, str(reserve.choices[0].message.content)
+
+    reserve_body = {
+        "id": "chatcmpl-reserve",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "FALLBACK_OK"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    with respx.mock(using="httpx") as mock:
+        go_route = mock.post("https://opencode.ai/inference/go/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": f"Usage limit reached {PROMPT_SENTINEL}",
+                        "type": "rate_limit_error",
+                    }
+                },
+            )
+        )
+        reserve_route = mock.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=reserve_body)
+        )
+        _reserve1, text1 = await reserved_request(1)
+        assert text1 == "FALLBACK_OK"
+        assert len(transport.events) == 1
+        assert transport.events[0]["event"] == "litellm_subscription_exhausted"
+        assert go_route.call_count == 1
+        assert reserve_route.call_count == 1
+
+        _reserve2, text2 = await reserved_request(2)
+        assert text2 == "FALLBACK_OK"
+        assert len(transport.events) == 1
+        assert go_route.call_count == 2
+        assert reserve_route.call_count == 2
+
+        _reserve3, text3 = await reserved_request(3)
+        assert text3 == "FALLBACK_OK"
+        assert [event["event"] for event in transport.events] == [
+            "litellm_subscription_exhausted",
+            "litellm_subscription_access_lost",
+        ]
+        assert go_route.call_count == 3
+        assert reserve_route.call_count == 3
+
+        _reserve4, text4 = await reserved_request(4)
+        assert text4 == "FALLBACK_OK"
+        assert len(transport.events) == 2
+        assert go_route.call_count == 4
+        assert reserve_route.call_count == 4
+
+    assert len(usage_calls) == 4
+    assert all(url == GO_USAGE_URL for url, _headers, _timeout in usage_calls)
+    assert all(timeout == 1.5 for _url, _headers, timeout in usage_calls)
+    assert all(headers["Authorization"] == f"Bearer {usage_key}" for _url, headers, _timeout in usage_calls)
+    assert all(headers["x-opencode-session"] == "server-go-session" for _url, headers, _timeout in usage_calls)
+    assert all(headers["User-Agent"] == "server-go-agent/1.0" for _url, headers, _timeout in usage_calls)
+    assert [event["event"] for event in transport.events] == [
+        "litellm_subscription_exhausted",
+        "litellm_subscription_access_lost",
+    ]
+    limit_event, access_event = transport.events
+    assert limit_event["subscription"] == "cred_native_go"
+    assert limit_event["deployment_id"] == "dep-native-go"
+    assert limit_event["windows"] == [
+        {
+            "name": "weekly",
+            "status": "rate-limited",
+            "percent": 100,
+            "reset_at": "2026-12-23T00:00:00.000Z",
+        }
+    ]
+    assert access_event["subscription"] == "cred_native_go"
+    assert access_event["reason"] == "EntitlementError"
+    for event in transport.events:
+        _assert_safe(event)
+        text = format_telegram_message(event)
+        _assert_safe(text)
+        assert usage_key not in text
+        assert "synthetic-native-go-key" not in text
+    assert callback._states == {}
+    assert callback._request_token.get() is None
 
 
 def test_format_telegram_message_is_safe_and_contains_attempts() -> None:
