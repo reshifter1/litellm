@@ -80,6 +80,96 @@ def _exception_outcome(exception: BaseException) -> tuple[int | None, str | None
     return _extract_status_code(effective), _safe_error_type(type(effective).__name__)
 
 
+_SUBSCRIPTION_EXHAUSTED_EVENT = "litellm_subscription_exhausted"
+_ANTHROPIC_UNIFIED_HEADER_PREFIX = "anthropic-ratelimit-unified-"
+_PROVIDER_HEADER_PREFIX = "llm_provider-"
+_SUBSCRIPTION_HEADER_VALUES = frozenset({"allowed", "allowed_warning", "rejected"})
+_WINDOW_RESET_RE = re.compile(r"^(?:\d{1,12}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2}))$")
+_MAX_EXHAUSTED_WINDOWS_PER_DEPLOYMENT = 8
+
+
+def _exception_headers(exception: BaseException) -> dict[str, str]:
+    """Collect provider response headers from the exception chain without reading error messages."""
+    headers: dict[str, str] = {}
+    queue: list[BaseException] = [exception]
+    seen: set[int] = set()
+    while queue and len(seen) < 16:
+        current = queue.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        for attribute in ("original_exception", "__cause__", "__context__"):
+            nested = getattr(current, attribute, None)
+            if isinstance(nested, BaseException):
+                queue.append(nested)
+        sources = (
+            getattr(getattr(current, "response", None), "headers", None),
+            getattr(current, "headers", None),
+        )
+        for source in sources:
+            items = getattr(source, "items", None)
+            if not callable(items):
+                continue
+            try:
+                raw_items = list(items())
+            except Exception:
+                continue
+            for key, value in raw_items:
+                if not isinstance(key, str) or not isinstance(value, str):
+                    continue
+                name = key.strip().lower().removeprefix(_PROVIDER_HEADER_PREFIX)
+                if not name.startswith(_ANTHROPIC_UNIFIED_HEADER_PREFIX):
+                    continue
+                if len(value) > 256:
+                    continue
+                headers.setdefault(name, value.strip())
+    return headers
+
+
+def _subscription_exhaustion_signal(exception: BaseException) -> tuple[dict[str, object], str] | None:
+    """Return safe fields and window key only for confirmed structured subscription exhaustion.
+
+    Confirmed means the provider's unified subscription rate-limit headers explicitly report
+    ``status: rejected`` or ``overage-in-use: true``. Ordinary 429/403/network failures carry
+    none of these headers and are not classified as subscription exhaustion. Providers without
+    a structured exhaustion signal are not inferred from status codes or error text.
+    """
+    headers = _exception_headers(exception)
+    status_raw = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}status")
+    status = status_raw.strip().lower() if isinstance(status_raw, str) else None
+    if status not in _SUBSCRIPTION_HEADER_VALUES:
+        status = None
+    overage_status_raw = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}overage-status")
+    overage_status = overage_status_raw.strip().lower() if isinstance(overage_status_raw, str) else None
+    if overage_status not in _SUBSCRIPTION_HEADER_VALUES:
+        overage_status = None
+    overage_in_use = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}overage-in-use")
+    overage_active = isinstance(overage_in_use, str) and overage_in_use.strip().lower() == "true"
+    if status != "rejected" and not overage_active:
+        return None
+    reset_raw = headers.get(f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}reset") or headers.get(
+        f"{_ANTHROPIC_UNIFIED_HEADER_PREFIX}overage-reset"
+    )
+    window_key = "<unknown>"
+    safe_reset: str | None = None
+    if isinstance(reset_raw, str):
+        candidate = reset_raw.strip()
+        if candidate and len(candidate) <= 128 and all(ord(ch) >= 32 for ch in candidate):
+            window_key = candidate
+            if _WINDOW_RESET_RE.match(candidate):
+                safe_reset = candidate
+    fields: dict[str, object] = {}
+    if status is not None:
+        fields["subscription_status"] = status
+    if overage_status is not None:
+        fields["overage_status"] = overage_status
+    if overage_active:
+        fields["overage_in_use"] = True
+    if safe_reset is not None:
+        fields["window_reset"] = safe_reset
+    return fields, window_key
+
+
 def _stream_failure_types(exception: BaseException) -> tuple[list[str], bool, str | None]:
     from litellm.exceptions import MidStreamFallbackError
 
@@ -197,6 +287,32 @@ def _chunk_has_output(chunk: object) -> bool:
 
 def format_telegram_message(event: Mapping[str, object]) -> str:
     model_group = _safe_label(event.get("model_group")) or "unknown"
+    if event.get("event") == _SUBSCRIPTION_EXHAUSTED_EVENT:
+        lines = [f"LiteLLM subscription exhausted: {model_group}"]
+        deployment_id = _safe_label(event.get("deployment_id"))
+        if deployment_id is not None:
+            lines.append(f"deployment: {deployment_id}")
+        status_code = _coerce_status_code(event.get("status_code"))
+        if status_code is not None:
+            lines.append(f"status: {status_code}")
+        error_type = _safe_error_type(event.get("error_type"))
+        if error_type is not None:
+            lines.append(f"error: {error_type}")
+        subscription_status = event.get("subscription_status")
+        if isinstance(subscription_status, str) and subscription_status in _SUBSCRIPTION_HEADER_VALUES:
+            lines.append(f"subscription status: {subscription_status}")
+        overage_status = event.get("overage_status")
+        if isinstance(overage_status, str) and overage_status in _SUBSCRIPTION_HEADER_VALUES:
+            lines.append(f"overage status: {overage_status}")
+        if event.get("overage_in_use") is True:
+            lines.append("overage in use: true")
+        window_reset = event.get("window_reset")
+        if isinstance(window_reset, str) and _WINDOW_RESET_RE.match(window_reset):
+            lines.append(f"window reset: {window_reset}")
+        text = "\n".join(lines)
+        if len(text) > 3500:
+            text = text[:3497] + "..."
+        return text
     lines = [f"LiteLLM route exhausted: {model_group}"]
     status_code = _coerce_status_code(event.get("status_code"))
     if status_code is not None:
@@ -330,6 +446,7 @@ class RouteExhaustionAlertCallback(CustomLogger):
         self._state_ttl_seconds = state_ttl_seconds
         self._clock = clock
         self._states: dict[str, _RequestState] = {}
+        self._exhausted_windows: dict[str, dict[str, None]] = {}
         self._request_token: ContextVar[str | None] = ContextVar(
             f"route_exhaustion_request_token_{id(self)}", default=None
         )
@@ -541,6 +658,84 @@ class RouteExhaustionAlertCallback(CustomLogger):
             target.error_type = safe_error
         state.updated_at = self._now()
 
+    def _attempt_for_deployment(self, state: _RequestState, deployment_id: str | None) -> _AttemptRecord | None:
+        if deployment_id is not None:
+            for attempt in reversed(state.attempts):
+                if attempt.deployment_id == deployment_id:
+                    return attempt
+        return state.attempts[-1] if state.attempts else None
+
+    def _subscription_window_is_new(self, deployment_id: str, window_key: str) -> bool:
+        windows = self._exhausted_windows.setdefault(deployment_id, {})
+        if window_key in windows:
+            return False
+        windows[window_key] = None
+        while len(windows) > _MAX_EXHAUSTED_WINDOWS_PER_DEPLOYMENT:
+            windows.pop(next(iter(windows)))
+        return True
+
+    @staticmethod
+    def _subscription_oauth_stamp(request_data: Mapping[str, object]) -> object:
+        for key in ("metadata", "litellm_metadata"):
+            metadata = _as_mapping(request_data.get(key))
+            if metadata is not None and "used_client_oauth_token" in metadata:
+                return metadata.get("used_client_oauth_token")
+        return None
+
+    async def _maybe_send_subscription_exhausted(
+        self,
+        state: _RequestState,
+        *,
+        deployment_id: object,
+        exception: BaseException,
+    ) -> None:
+        if state.model_group is None or not self._is_target_group(state.model_group):
+            return
+        model_group = _safe_label(state.model_group)
+        if model_group is None:
+            return
+        attempt = self._attempt_for_deployment(state, _safe_label(deployment_id))
+        safe_deployment = _safe_label(deployment_id) or (attempt.deployment_id if attempt is not None else None)
+        if safe_deployment is None:
+            return
+        signal = _subscription_exhaustion_signal(exception)
+        if signal is None:
+            return
+        extra_fields, window_key = signal
+        if not self._subscription_window_is_new(safe_deployment, window_key):
+            return
+        attempt_index = (
+            next(
+                (index for index, candidate in enumerate(state.attempts, 1) if candidate is attempt),
+                len(state.attempts),
+            )
+            if attempt is not None
+            else len(state.attempts)
+        )
+        order = attempt.order if attempt is not None and attempt.order is not None else attempt_index
+        event: dict[str, object] = {
+            "event": _SUBSCRIPTION_EXHAUSTED_EVENT,
+            "model_group": model_group,
+            "attempt": attempt_index,
+            "order": order,
+            "deployment_id": safe_deployment,
+        }
+        if state.requested_model is not None and state.requested_model != model_group:
+            event["requested_model"] = state.requested_model
+        status_code, error_type = _exception_outcome(exception)
+        if status_code is not None:
+            event["status_code"] = status_code
+        if error_type is not None:
+            event["error_type"] = error_type
+        event.update(extra_fields)
+        try:
+            await self._transport.send(event)
+        except Exception as exc:
+            verbose_proxy_logger.warning(
+                "subscription exhaustion alert transport failed: %s",
+                type(exc).__name__,
+            )
+
     async def async_post_call_failure_deployment_hook(
         self,
         request_data: Mapping[str, object],
@@ -566,6 +761,12 @@ class RouteExhaustionAlertCallback(CustomLogger):
             status_code=status_code,
             error_type=error_type,
         )
+        if self._subscription_oauth_stamp(request_data) is not False:
+            await self._maybe_send_subscription_exhausted(
+                state,
+                deployment_id=deployment_id,
+                exception=exception,
+            )
 
     async def async_post_call_success_hook(
         self,

@@ -5,9 +5,11 @@ import weakref
 from collections.abc import AsyncIterator, Mapping
 from types import MappingProxyType, SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
+from litellm.exceptions import RateLimitError
 from litellm.proxy.hooks.route_exhaustion_alerts import (
     AlertTransport,
     JsonWebhookTransport,
@@ -53,6 +55,18 @@ class ProviderError(Exception):
     def __init__(self, message: str, status_code: int | None = None):
         super().__init__(message)
         self.status_code = status_code
+
+
+class SubscriptionLimitError(Exception):
+    def __init__(
+        self,
+        headers: Mapping[str, str],
+        status_code: int = 429,
+        message: str = f"limit exceeded prompt_echo={PROMPT_SENTINEL} {SECRET_SENTINEL}",
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.response = SimpleNamespace(headers=dict(headers))
 
 
 class ProxyRequest:
@@ -1215,6 +1229,275 @@ async def test_callback_does_not_retain_request_payload_or_metadata() -> None:
     del kwargs, metadata, kwargs_metadata, request, response, sentinel
     gc.collect()
     assert sentinel_ref() is None
+
+
+@pytest.mark.asyncio
+async def test_confirmed_subscription_exhaustion_signals_even_on_successful_fallback() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-subscription-fallback", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(
+        deployment_group="base", deployment_id="dep-base-order1", order=1, call_stream=True
+    )
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(first_kwargs),
+        SubscriptionLimitError(
+            {
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-overage-status": "rejected",
+                "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
+                "anthropic-ratelimit-unified-note": f"SECRET {SECRET_SENTINEL}",
+            }
+        ),
+        None,
+    )
+    second_kwargs = request.deployment_kwargs(
+        deployment_group="base", deployment_id="dep-base-order2", order=2, call_stream=True
+    )
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_success_hook(request.data, None, object())
+
+    assert transport.events == [
+        {
+            "event": "litellm_subscription_exhausted",
+            "model_group": "base",
+            "attempt": 1,
+            "order": 1,
+            "deployment_id": "dep-base-order1",
+            "status_code": 429,
+            "error_type": "SubscriptionLimitError",
+            "subscription_status": "rejected",
+            "overage_status": "rejected",
+            "window_reset": "2026-12-22T20:00:00Z",
+        }
+    ]
+    _assert_safe(transport.events[0])
+    text = format_telegram_message(transport.events[0])
+    assert "LiteLLM subscription exhausted: base" in text
+    assert "deployment: dep-base-order1" in text
+    assert "subscription status: rejected" in text
+    assert "window reset: 2026-12-22T20:00:00Z" in text
+    _assert_safe(text)
+    assert callback._states == {}
+    assert callback._request_token.get() is None
+
+
+@pytest.mark.asyncio
+async def test_subscription_exhaustion_deduplicates_one_window_and_separates_subscriptions() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+
+    async def exhaust(deployment_id: str, reset: str) -> None:
+        request = await ProxyRequest(f"req-{deployment_id}-{reset}", "base").bind(callback)
+        kwargs = request.deployment_kwargs(deployment_group="base", deployment_id=deployment_id, order=1)
+        await callback.async_pre_call_deployment_hook(kwargs, None)
+        await callback.async_post_call_failure_deployment_hook(
+            request.failure_deployment_data(kwargs),
+            SubscriptionLimitError(
+                {
+                    "anthropic-ratelimit-unified-status": "rejected",
+                    "anthropic-ratelimit-unified-reset": reset,
+                }
+            ),
+            None,
+        )
+        await callback.async_post_call_success_hook(request.data, None, object())
+
+    await exhaust("dep-base-order1", "2026-12-22T20:00:00Z")
+    await exhaust("dep-base-order1", "2026-12-22T20:00:00Z")
+    assert len(transport.events) == 1
+    await exhaust("dep-base-order1", "2026-12-22T21:00:00Z")
+    assert len(transport.events) == 2
+    assert transport.events[1]["window_reset"] == "2026-12-22T21:00:00Z"
+    await exhaust("dep-base-order2", "2026-12-22T21:00:00Z")
+    assert len(transport.events) == 3
+    assert [event["deployment_id"] for event in transport.events] == [
+        "dep-base-order1",
+        "dep-base-order1",
+        "dep-base-order2",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "headers"),
+    [
+        (429, {}),
+        (403, {"anthropic-ratelimit-unified-status": "allowed"}),
+        (429, {"anthropic-ratelimit-unified-status": "allowed_warning"}),
+        (429, {"anthropic-ratelimit-unified-overage-status": "rejected"}),
+        (429, {"retry-after": "60"}),
+        (None, None),
+    ],
+)
+async def test_ordinary_failures_do_not_signal_subscription_exhaustion(
+    status_code: int | None, headers: Mapping[str, str] | None
+) -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-ordinary-failure", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    exception: Exception = (
+        ProviderError(f"network error {UPSTREAM_ECHO}", status_code=status_code)
+        if headers is None
+        else SubscriptionLimitError(headers, status_code=status_code if status_code is not None else 429)
+    )
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(first_kwargs), exception, None
+    )
+    second_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order2", order=2)
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_success_hook(request.data, None, object())
+
+    assert transport.events == []
+    assert callback._states == {}
+
+
+@pytest.mark.asyncio
+async def test_explicit_non_oauth_stamp_does_not_signal_subscription_exhaustion() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-api-key-limit", "base").bind(callback)
+    first_kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
+    metadata = first_kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    metadata["used_client_oauth_token"] = False
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(first_kwargs),
+        SubscriptionLimitError(
+            {
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
+            }
+        ),
+        None,
+    )
+    await callback.async_post_call_success_hook(request.data, None, object())
+
+    assert transport.events == []
+
+
+@pytest.mark.asyncio
+async def test_confirmed_signal_reads_structured_headers_from_litellm_rate_limit_response() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-real-rate-limit", "base").bind(callback)
+    kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
+    await callback.async_pre_call_deployment_hook(kwargs, None)
+    response = httpx.Response(
+        429,
+        headers={
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
+        },
+        request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+    )
+    error = RateLimitError(
+        f"rate limited {UPSTREAM_ECHO} {PROMPT_SENTINEL}",
+        llm_provider="anthropic",
+        model="claude-test",
+        response=response,
+    )
+    await callback.async_post_call_failure_deployment_hook(request.failure_deployment_data(kwargs), error, None)
+    await callback.async_post_call_success_hook(request.data, None, object())
+
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert event["event"] == "litellm_subscription_exhausted"
+    assert event["status_code"] == 429
+    assert event["error_type"] == "RateLimitError"
+    assert event["window_reset"] == "2026-12-22T20:00:00Z"
+    _assert_safe(event)
+
+
+@pytest.mark.asyncio
+async def test_confirmed_subscription_exhaustion_keeps_separate_single_route_exhausted_signal() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+    request = await ProxyRequest("req-subscription-total", "smart").bind(callback)
+    first_kwargs = request.deployment_kwargs(
+        deployment_group="smart", deployment_id="dep-smart-order1", order=1, call_stream=True
+    )
+    await callback.async_pre_call_deployment_hook(first_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(first_kwargs),
+        SubscriptionLimitError(
+            {
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-reset": "2026-12-22T20:00:00Z",
+            }
+        ),
+        None,
+    )
+    second_kwargs = request.deployment_kwargs(
+        deployment_group="smart", deployment_id="dep-smart-order2", order=2, call_stream=True
+    )
+    await callback.async_pre_call_deployment_hook(second_kwargs, None)
+    await callback.async_post_call_failure_deployment_hook(
+        request.failure_deployment_data(second_kwargs),
+        ProviderError("ORDER2_FAILED", status_code=502),
+        None,
+    )
+    response = await request.fail(
+        callback,
+        ProviderError(f"ORDER2_FAILED {UPSTREAM_ECHO} {PROMPT_SENTINEL}", status_code=502),
+    )
+
+    assert [event["event"] for event in transport.events] == [
+        "litellm_subscription_exhausted",
+        "litellm_route_exhausted",
+    ]
+    assert transport.events[0]["deployment_id"] == "dep-smart-order1"
+    route_event = transport.events[1]
+    assert route_event["model_group"] == "smart"
+    assert route_event["status_code"] == 502
+    assert len(route_event["attempts"]) == 2
+    assert isinstance(response, HTTPException)
+    assert response.status_code == 502
+    for event in transport.events:
+        _assert_safe(event)
+    _assert_safe(response.detail)
+
+
+@pytest.mark.asyncio
+async def test_prefixed_overage_in_use_header_is_confirmed_signal_once_without_known_reset() -> None:
+    transport = RecordingTransport()
+    callback = RouteExhaustionAlertCallback(transport=transport)
+
+    async def exhaust() -> None:
+        request = await ProxyRequest("req-overage", "base").bind(callback)
+        kwargs = request.deployment_kwargs(deployment_group="base", deployment_id="dep-base-order1", order=1)
+        await callback.async_pre_call_deployment_hook(kwargs, None)
+        await callback.async_post_call_failure_deployment_hook(
+            request.failure_deployment_data(kwargs),
+            SubscriptionLimitError(
+                {
+                    "llm_provider-anthropic-ratelimit-unified-status": "allowed",
+                    "llm_provider-anthropic-ratelimit-unified-overage-in-use": "true",
+                    "anthropic-ratelimit-unified-reset": f"raw {SECRET_SENTINEL}",
+                }
+            ),
+            None,
+        )
+        await callback.async_post_call_success_hook(request.data, None, object())
+
+    await exhaust()
+    await exhaust()
+
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert event["event"] == "litellm_subscription_exhausted"
+    assert event["subscription_status"] == "allowed"
+    assert event["overage_in_use"] is True
+    assert "window_reset" not in event
+    _assert_safe(event)
+    text = format_telegram_message(event)
+    assert "overage in use: true" in text
+    assert SECRET_SENTINEL not in text
+    _assert_safe(text)
 
 
 def test_format_telegram_message_is_safe_and_contains_attempts() -> None:
